@@ -1,19 +1,10 @@
-import type { PoolStatus } from "./status.ts";
-
 export type GeminiPromptMode = "ask" | "search" | "image" | "review";
-
-export type ComposerMenuAction = "menu" | GeminiPromptMode | "accounts" | "settings";
 
 export type GeminiSlashIntent =
   | { kind: "settings" }
   | { kind: "accounts" }
   | { kind: "send"; mode: GeminiPromptMode; body: string }
   | { kind: "prefill"; mode: "ask" | "search" | "image" };
-
-export interface StatusToastSummary {
-  message: string;
-  variant: "info" | "success" | "warning" | "error";
-}
 
 const DIRECTIVE_PREFIXES: Record<GeminiPromptMode, string> = {
   ask: "请调用 lychee_ask（Gemini）回答：",
@@ -101,54 +92,4 @@ export function applyComposerDirective(currentPrompt: string, mode: GeminiPrompt
   const remainder = stripExistingDirective(currentPrompt);
   const prefix = DIRECTIVE_PREFIXES[mode];
   return remainder ? `${prefix}${remainder}` : prefix;
-}
-
-export function formatStatusToast(status: PoolStatus): StatusToastSummary {
-  const backendLabel = status.mode === "lychee-http" ? "外部 LycheePro" : "AdsPower";
-
-  if (status.state === "offline") {
-    return {
-      variant: "warning",
-      message: `${backendLabel} 离线：${status.error.message}`,
-    };
-  }
-
-  if (status.state === "error") {
-    return {
-      variant: "error",
-      message: `账号池查询失败：${status.error.message}`,
-    };
-  }
-
-  const total = status.accounts.length;
-  if (total === 0) {
-    const emptyMessage =
-      status.mode === "lychee-http"
-        ? "外部 LycheePro 在线，当前账号池为空。"
-        : "AdsPower 在线，白名单为空或暂无账号（请前往设置页配置）。";
-    return { variant: "info", message: emptyMessage };
-  }
-
-  let ready = 0;
-  let sleeping = 0;
-  let cooldown = 0;
-  let needsLogin = 0;
-  for (const account of status.accounts) {
-    if (!account.enabled) continue;
-    if (account.status === "ready") ready += 1;
-    else if (account.status === "sleeping") sleeping += 1;
-    else if (account.status === "cooldown") cooldown += 1;
-    else if (account.status === "needs_login") needsLogin += 1;
-  }
-
-  const extras: string[] = [];
-  if (sleeping > 0) extras.push(`休眠 ${sleeping}`);
-  if (cooldown > 0) extras.push(`冷却 ${cooldown}`);
-  if (needsLogin > 0) extras.push(`需登录 ${needsLogin}`);
-  const suffix = extras.length ? `（${extras.join("、")}）` : "";
-
-  return {
-    variant: ready > 0 || sleeping > 0 ? "success" : "warning",
-    message: `${backendLabel} 在线：${ready} 就绪 / 共 ${total} 个账号${suffix}`,
-  };
 }

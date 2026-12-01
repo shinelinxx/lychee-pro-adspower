@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Paseo Plugin](https://img.shields.io/badge/Paseo-%3E%3D0.18.1-emerald.svg)](https://getpaseo.com)
-[![Version](https://img.shields.io/badge/version-0.2.3-informational.svg)](https://github.com/shinelinxx/lychee-pro-adspower/releases/tag/v0.2.3)
+[![Version](https://img.shields.io/badge/version-0.2.4-informational.svg)](https://github.com/shinelinxx/lychee-pro-adspower/releases/tag/v0.2.4)
 
 面向 [Paseo](https://getpaseo.com)（`>= 0.18.1`）的网页 AI 多账号池插件（插件 ID：`lychee-pro`），支持 **内置 AdsPower CDP（Gemini，默认）** 与 **外部 LycheePro 控制端口（17322）** 双后端共存。通过统一工具接口（`lychee_ask`、`lychee_accounts`、`lychee_history`）与桌面端/手机端显式快捷入口，为 Paseo 前台 Agent 注入网页 AI 问答、多轮续聊、深度思考（Deep Think）、深度研究（Deep Research）、原生生图与附件上传能力。
 
@@ -84,7 +84,6 @@ paseo plugin ls
   - `/gemini accounts`：调用 `lychee_accounts` 查看账号池状态。
   - `/gemini settings`：直接打开插件设置与账号池页。
   - 仅输入 `/gemini`、`/gemini search` 或 `/gemini image`（不带正文）时，自动向输入框填入对应前缀并聚焦末尾。
-- **输入框 `Gemini` 交互菜单**：在桌面端输入框控件栏（窄窗与移动端自动收入溢出菜单）快速切换显式前缀，保留已有草稿并自动替换旧前缀不叠加；也可不改草稿直接 Toast 查看账号池摘要。
 - **Command Center 快捷入口**：按 `Cmd+K` / `Ctrl+K` 搜索 `LycheePro（AdsPower版）：设置与账号池`（关键词 `lychee`、`gemini`、`adspower`、`settings`、`accounts`）直达设置页。
 
 ---

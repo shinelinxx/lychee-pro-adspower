@@ -1,5 +1,4 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { createLycheeComposerMenu } from "./client/composer.tsx";
 import { registerLycheeComposerPills } from "./client/pills.ts";
 import { LycheeSettingsScreen } from "./client/settings.tsx";
 import {
@@ -49,11 +48,6 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
-  const removeComposer = client.addComposerItem({
-    id: "lychee-menu",
-    Component: createLycheeComposerMenu(client),
-  });
-
   const removePills = registerLycheeComposerPills(client);
 
   const removeCommand = client.addCommandCenterItem({
@@ -67,7 +61,7 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
-  const cleanups = [removeSettings, removeSlash, removeComposer, removePills, removeCommand];
+  const cleanups = [removeSettings, removeSlash, removePills, removeCommand];
   return () => {
     for (let i = cleanups.length - 1; i >= 0; i -= 1) {
       cleanups[i]();

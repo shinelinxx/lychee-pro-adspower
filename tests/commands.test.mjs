@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   applyComposerDirective,
   buildExplicitPrompt,
-  formatStatusToast,
   parseGeminiSlashArgs,
 } from "../shared/commands.ts";
 
@@ -84,69 +83,4 @@ test("applyComposerDirective preserves draft text and deduplicates switched pref
 
   const emptySwitch = applyComposerDirective(emptyAsk, "search");
   assert.equal(emptySwitch, buildExplicitPrompt("search"));
-});
-
-test("formatStatusToast summarizes offline, error, empty, and active pool states", () => {
-  const offline = formatStatusToast({
-    state: "offline",
-    mode: "adspower-cdp",
-    error: { kind: "offline", message: "connection refused" },
-  });
-  assert.equal(offline.variant, "warning");
-  assert.match(offline.message, /AdsPower 离线.*connection refused/);
-
-  const error = formatStatusToast({
-    state: "error",
-    mode: "lychee-http",
-    error: { kind: "http", message: "503 unavailable" },
-  });
-  assert.equal(error.variant, "error");
-  assert.match(error.message, /账号池查询失败.*503 unavailable/);
-
-  const emptyAdsPower = formatStatusToast({
-    state: "online",
-    mode: "adspower-cdp",
-    health: { ok: true },
-    accounts: [],
-  });
-  assert.equal(emptyAdsPower.variant, "info");
-  assert.match(emptyAdsPower.message, /AdsPower 在线.*白名单/);
-
-  const emptyHttp = formatStatusToast({
-    state: "online",
-    mode: "lychee-http",
-    health: { ok: true },
-    accounts: [],
-  });
-  assert.equal(emptyHttp.variant, "info");
-  assert.match(emptyHttp.message, /外部 LycheePro 在线.*为空/);
-
-  const mixed = formatStatusToast({
-    state: "online",
-    mode: "adspower-cdp",
-    health: { ok: true },
-    accounts: [
-      { id: "p1", platform: "gemini", enabled: true, status: "ready" },
-      { id: "p2", platform: "gemini", enabled: true, status: "sleeping" },
-      { id: "p3", platform: "gemini", enabled: true, status: "cooldown" },
-      { id: "p4", platform: "gemini", enabled: true, status: "needs_login" },
-      { id: "p5", platform: "gemini", enabled: false, status: "ready" },
-    ],
-  });
-  assert.equal(mixed.variant, "success");
-  assert.match(mixed.message, /1 就绪 \/ 共 5 个账号/);
-  assert.match(mixed.message, /休眠 1/);
-  assert.match(mixed.message, /冷却 1/);
-  assert.match(mixed.message, /需登录 1/);
-
-  const allBlocked = formatStatusToast({
-    state: "online",
-    mode: "adspower-cdp",
-    health: { ok: true },
-    accounts: [
-      { id: "p1", platform: "gemini", enabled: true, status: "needs_login" },
-    ],
-  });
-  assert.equal(allBlocked.variant, "warning");
-  assert.match(allBlocked.message, /0 就绪 \/ 共 1 个账号/);
 });
