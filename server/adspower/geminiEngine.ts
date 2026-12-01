@@ -28,7 +28,7 @@ const geminiAppUrl = "https://gemini.google.com/app";
 const observerBindingName = "__lycheeGeminiReport";
 const authCookieNames = new Set(["__Secure-1PSID", "SID"]);
 
-export type ProfileFailureReason = "captcha" | "needs_login" | "cooldown";
+export type ProfileFailureReason = "captcha" | "needs_login" | "cooldown" | "unsupported_mode";
 
 export class GeminiProfileError extends LycheeError {
   readonly profileReason: ProfileFailureReason;
@@ -273,11 +273,24 @@ const dismissWelcomeScript = `(() => {
   return null;
 })()`;
 
-function buildToggleScript(mode: "deepThink" | "search" | "image"): string {
+export function buildToggleScript(mode: "deepThink" | "search" | "image"): string {
   const patterns: Record<"deepThink" | "search" | "image", string[]> = {
     deepThink: ["deep think", "深度思考", "thinking level", "思考级别", "thinking"],
     search: ["deep research", "深度研究", "search google", "在 google 上搜索", "web search", "联网搜索", "research"],
-    image: ["create image", "制作图片", "生成图片", "imagen", "generate image"],
+    image: [
+      "create image",
+      "create images",
+      "generate image",
+      "image generation",
+      "制作图片",
+      "生成图片",
+      "创建图片",
+      "图片生成",
+      "生成图像",
+      "制作图像",
+      "创建图像",
+      "imagen",
+    ],
   };
   const keywords = JSON.stringify(patterns[mode]);
   const isDeepThink = mode === "deepThink";
@@ -299,6 +312,14 @@ function buildToggleScript(mode: "deepThink" | "search" | "image"): string {
         return keywords.some((kw) => text.includes(kw));
       });
     };
+    const waitForMatch = async (getRoot, maxAttempts = 4, stepMs = 200) => {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const found = findMatch(getRoot());
+        if (found) return found;
+        if (attempt + 1 < maxAttempts) await wait(stepMs);
+      }
+      return undefined;
+    };
     const closeBackdrop = () => {
       const bd = document.querySelector('.cdk-overlay-backdrop');
       if (bd && typeof bd.click === 'function') bd.click();
@@ -307,24 +328,35 @@ function buildToggleScript(mode: "deepThink" | "search" | "image"): string {
     let match = findMatch(document);
     let openedMenu = false;
     if (!match) {
-      const trigger = ${isDeepThink}
-        ? document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode picker" i], button[aria-label*="模式选择器" i]')
-        : Array.from(document.querySelectorAll('button')).find((b) => !inSidebar(b) && /upload\\s*&\\s*tools|上传和工具/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')));
-      if (trigger && typeof trigger.click === 'function') {
+      const triggers = ${isDeepThink}
+        ? [document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode picker" i], button[aria-label*="模式选择器" i]')].filter(Boolean)
+        : Array.from(document.querySelectorAll('button')).filter((b) => {
+            if (inSidebar(b)) return false;
+            const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-test-id') || '') + ' ' + (b.innerText || '')).trim();
+            return /upload\\s*&\\s*tools|上传和工具|toolbox|open\\s*tools|打开工具|工具箱|^tools$|^工具$/i.test(label)
+              || b.classList.contains('toolbox-drawer-button');
+          });
+      for (const trigger of triggers) {
+        if (!trigger || typeof trigger.click !== 'function') continue;
         trigger.click();
         openedMenu = true;
-        await wait(450);
-        const searchRoot = ${isDeepThink} ? document : (document.querySelector('.cdk-overlay-container') || document);
-        match = findMatch(searchRoot);
+        await wait(250);
+        const getSearchRoot = () => (${isDeepThink} ? document : (document.querySelector('.cdk-overlay-container') || document));
+        match = await waitForMatch(getSearchRoot, 4, 200);
         if (!match && !${isDeepThink}) {
+          const searchRoot = getSearchRoot();
           const more = Array.from(searchRoot.querySelectorAll('gem-menu-item, [role="menuitem"], button')).find((el) => /more tools|更多工具/i.test(el.innerText || ''));
           if (more && typeof more.click === 'function') {
             more.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
             more.click();
-            await wait(450);
-            match = findMatch(searchRoot);
+            await wait(250);
+            match = await waitForMatch(getSearchRoot, 4, 200);
           }
         }
+        if (match) break;
+        closeBackdrop();
+        await wait(150);
+        openedMenu = false;
       }
     }
 
@@ -913,13 +945,31 @@ export class CdpGeminiEngine implements GeminiEngine {
     if (options.search) requested.push("search");
     if (options.image) requested.push("image");
 
+    const retryDelayMs = this.pollIntervalMs >= 50 ? Math.min(500, this.pollIntervalMs) : Math.max(5, this.pollIntervalMs);
     for (const mode of requested) {
-      const outcome = await this.evalValue<{ found: boolean; active: boolean }>(tab, buildToggleScript(mode), signal, true);
+      checkCancellation(signal);
+      let outcome = await this.evalValue<{ found: boolean; active: boolean }>(tab, buildToggleScript(mode), signal, true);
       if (!outcome?.found) {
-        throw new LycheeError("protocol", `当前 Gemini 页面未找到「${modeDisplayName(mode)}」模式开关，请确认账号支持该功能。`);
+        try {
+          await delay(retryDelayMs, undefined, { signal });
+        } catch {
+          throw cancelled();
+        }
+        outcome = await this.evalValue<{ found: boolean; active: boolean }>(tab, buildToggleScript(mode), signal, true);
+      }
+      if (!outcome?.found) {
+        throw new GeminiProfileError(
+          "unsupported_mode",
+          `当前 Gemini 页面未找到「${modeDisplayName(mode)}」模式开关，请确认账号支持该功能。`,
+          { hasOutput: false },
+        );
       }
       if (!outcome.active) {
-        throw new LycheeError("protocol", `未能激活 Gemini「${modeDisplayName(mode)}」模式开关，已中止以避免静默降级。`);
+        throw new GeminiProfileError(
+          "unsupported_mode",
+          `未能激活 Gemini「${modeDisplayName(mode)}」模式开关，已中止以避免静默降级。`,
+          { hasOutput: false },
+        );
       }
     }
   }

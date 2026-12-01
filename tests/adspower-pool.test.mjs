@@ -234,3 +234,102 @@ test("AdsPowerBackend rejects send when allowlist is empty", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("AdsPowerBackend auto-fails over on unsupported_mode without tainting profile availability", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-unsupported-mode-"));
+  try {
+    const store = new LocalStore(dir);
+    const attempted = [];
+    const harness = createHarness({
+      profileIds: ["prof1", "prof2"],
+      active: ["prof1", "prof2"],
+      engineSend: async (profileId, req) => {
+        attempted.push({ profileId, image: Boolean(req.options?.image) });
+        if (profileId === "prof1" && req.options?.image) {
+          throw new GeminiProfileError(
+            "unsupported_mode",
+            "当前 Gemini 页面未找到「Image Generation」模式开关，请确认账号支持该功能。",
+            { hasOutput: false },
+          );
+        }
+        return { text: `Handled by ${profileId}`, citations: [], images: [] };
+      },
+    });
+
+    const backend = new AdsPowerBackend({
+      api: harness.api,
+      tabPool: harness.tabPool,
+      store,
+      profileIds: ["prof1", "prof2"],
+      engine: harness.engine,
+    });
+
+    // Non-strict image request fails over from prof1 to prof2
+    const imgReply = await backend.send({ text: "Draw cat", options: { image: true }, timeoutMs: 5_000 });
+    assert.equal(imgReply.accountId, "prof2");
+    assert.deepEqual(attempted, [
+      { profileId: "prof1", image: true },
+      { profileId: "prof2", image: true },
+    ]);
+
+    // prof1 must remain ready (NOT needs_login or cooldown) for normal chat
+    const accounts = await backend.accounts();
+    assert.equal(accounts.find((a) => a.id === "prof1")?.status, "ready");
+    assert.equal(accounts.find((a) => a.id === "prof2")?.status, "ready");
+
+    const chatReply = await backend.send({ text: "Normal chat", timeoutMs: 5_000 });
+    assert.equal(chatReply.accountId, "prof1");
+
+    // strict: true forbids failover on unsupported_mode
+    attempted.length = 0;
+    await assert.rejects(
+      () => backend.send({ text: "Strict draw", accountId: "prof1", strict: true, options: { image: true }, timeoutMs: 5_000 }),
+      (err) => err instanceof GeminiProfileError && err.profileReason === "unsupported_mode" && /Image Generation/.test(err.message),
+    );
+    assert.deepEqual(attempted, [{ profileId: "prof1", image: true }]);
+    assert.equal((await backend.accounts()).find((a) => a.id === "prof1")?.status, "ready");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AdsPowerBackend throws explicit unsupported_mode error when all profiles lack requested mode", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-all-unsupported-"));
+  try {
+    const store = new LocalStore(dir);
+    const attempted = [];
+    const harness = createHarness({
+      profileIds: ["prof1", "prof2"],
+      active: ["prof1", "prof2"],
+      engineSend: async (profileId) => {
+        attempted.push(profileId);
+        throw new GeminiProfileError(
+          "unsupported_mode",
+          "当前 Gemini 页面未找到「Image Generation」模式开关，请确认账号支持该功能。",
+          { hasOutput: false },
+        );
+      },
+    });
+
+    const backend = new AdsPowerBackend({
+      api: harness.api,
+      tabPool: harness.tabPool,
+      store,
+      profileIds: ["prof1", "prof2"],
+      engine: harness.engine,
+    });
+
+    await assert.rejects(
+      () => backend.send({ text: "Draw dog", options: { image: true }, timeoutMs: 5_000 }),
+      (err) => err instanceof GeminiProfileError && err.profileReason === "unsupported_mode" && /Image Generation/.test(err.message),
+    );
+    assert.deepEqual(attempted, ["prof1", "prof2"]);
+
+    // Neither profile is marked needs_login or cooldown
+    const accounts = await backend.accounts();
+    assert.equal(accounts.find((a) => a.id === "prof1")?.status, "ready");
+    assert.equal(accounts.find((a) => a.id === "prof2")?.status, "ready");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

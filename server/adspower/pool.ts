@@ -298,6 +298,10 @@ export class AdsPowerBackend implements LycheeBackend {
   }
 
   private recordProfileFailure(profileId: string, error: GeminiProfileError) {
+    if (error.profileReason === "unsupported_mode") {
+      // Preserve normal chat availability; do not mark profile as needs_login or cooldown.
+      return;
+    }
     if (error.profileReason === "cooldown") {
       this.runtimeStates.set(profileId, {
         status: "cooldown",

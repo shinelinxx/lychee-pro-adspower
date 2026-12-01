@@ -205,3 +205,63 @@ test("hasImageGenerationPlaceholder and stripImagePlaceholders remove placeholde
   assert.equal(hasImageGenerationPlaceholder(plain), false);
   assert.equal(stripImagePlaceholders(plain), plain);
 });
+
+test("citation filter excludes vertexaisearch grounding-api-redirect URLs across all parser formats", () => {
+  const redirectUrl = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQH_mock_token_1234567890";
+  const goodUrl = "https://developer.mozilla.org/en-US/docs/Web/API";
+
+  // 1. StreamGenerate (wrb.fr)
+  const inner = JSON.stringify([
+    null,
+    ["c_ground1", "r_1"],
+    null,
+    null,
+    [[
+      "rc_1",
+      ["Answer with citations."],
+      null, null, null, null, null, null, null, null, null, null,
+      [
+        [redirectUrl, "Internal Redirect"],
+        [goodUrl, "MDN Web Docs"],
+      ],
+    ]],
+  ]);
+  const streamRaw = `)]}'\n${JSON.stringify([["wrb.fr", null, inner]])}`;
+  const streamParsed = parseGeminiStreamGenerate(streamRaw);
+  assert.deepEqual(streamParsed.citations, [{ url: goodUrl, title: "MDN Web Docs" }]);
+
+  // 2. Channel JSON
+  const channelRaw = `data: ${JSON.stringify({
+    text: "Channel answer",
+    citations: [
+      { url: redirectUrl, title: "Internal Redirect" },
+      { url: goodUrl, title: "MDN" },
+    ],
+  })}\ndata: [DONE]`;
+  const channelParsed = parseGeminiChannelFrames(channelRaw);
+  assert.deepEqual(channelParsed.citations, [{ url: goodUrl, title: "MDN" }]);
+
+  // 3. ProcessSession protobuf
+  const cand = Buffer.concat([
+    protoBytes(1, "rc_proto_g"),
+    protoBytes(2, protoBytes(1, "Proto answer")),
+    protoBytes(12, Buffer.concat([
+      protoBytes(1, redirectUrl),
+      protoBytes(2, goodUrl),
+    ])),
+  ]);
+  const payload = Buffer.concat([
+    protoBytes(2, Buffer.concat([protoBytes(1, "c_proto_g"), protoBytes(2, "r_proto_g")])),
+    protoBytes(5, cand),
+  ]);
+  const envelope = protoBytes(
+    2,
+    Buffer.concat([
+      protoVarint(1, 5),
+      protoBytes(7, protoBytes(1, protoBytes(4, protoBytes(4, payload)))),
+    ]),
+  );
+  const protoRaw = `200\n[[5,[${JSON.stringify(envelope.toString("base64"))}]]]\n`;
+  const protoParsed = parseGeminiProcessSessionFrames(protoRaw);
+  assert.deepEqual(protoParsed.citations, [{ url: goodUrl }]);
+});

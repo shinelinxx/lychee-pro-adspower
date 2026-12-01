@@ -108,7 +108,7 @@ function isHttpUrl(value: string): boolean {
 function dedupeCitations(items: readonly GeminiCitation[]): GeminiCitation[] {
   const seen = new Map<string, GeminiCitation>();
   for (const item of items) {
-    if (!isHttpUrl(item.url)) continue;
+    if (!isHttpUrl(item.url) || isIgnoredCitationUrl(item.url)) continue;
     const prev = seen.get(item.url);
     if (!prev || (!prev.title && item.title)) {
       seen.set(item.url, item);
@@ -489,7 +489,7 @@ function protoMessage(fields: ProtoField[] | undefined, fieldNum: number): Proto
 }
 
 function isIgnoredCitationUrl(url: string): boolean {
-  return /gemini\.google\.com|google\.com\/maps|googleapis\.com|drive-thirdparty\.googleusercontent\.com|contribution\.usercontent\.google\.com|googleusercontent\.com\/image_generation_content|gstatic\.com\/favicon|gstatic\.com\/images\/branding/i.test(url);
+  return /gemini\.google\.com|google\.com\/maps|googleapis\.com|drive-thirdparty\.googleusercontent\.com|contribution\.usercontent\.google\.com|googleusercontent\.com\/image_generation_content|gstatic\.com\/favicon|gstatic\.com\/images\/branding|vertexaisearch\.cloud\.google\.com\/grounding-api-redirect/i.test(url);
 }
 
 function isIgnoredImageUrl(url: string): boolean {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { CdpClient } from "../server/adspower/cdp.ts";
-import { CdpGeminiEngine, GeminiProfileError } from "../server/adspower/geminiEngine.ts";
+import { buildToggleScript, CdpGeminiEngine, GeminiProfileError } from "../server/adspower/geminiEngine.ts";
 import { LocalStore } from "../server/adspower/store.ts";
 import { MockSocket } from "./mock-cdp.mjs";
 
@@ -295,7 +295,7 @@ test("CdpGeminiEngine throws explicit error when requested mode switch is missin
   try {
     await assert.rejects(
       () => engine.sendTurn(tab, { prompt: "Research X", options: { search: true }, timeoutMs: 5_000 }, store, new AbortController().signal),
-      (err) => err?.kind === "protocol" && /Deep Research/.test(err.message),
+      (err) => err instanceof GeminiProfileError && err.profileReason === "unsupported_mode" && err.kind === "protocol" && !err.hasOutput && /Deep Research/.test(err.message),
     );
   } finally {
     client.dispose();
@@ -1034,6 +1034,92 @@ test("ISS-011: aborting during 8b CORS-fallback DOM image wait triggers bestEffo
     );
     assert.equal(corsFailed, true);
     assert.equal(stopClicked, true);
+  } finally {
+    client.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildToggleScript covers Chinese/English image labels and applyModeOptions retries after brief render wait", async () => {
+  const imageScript = buildToggleScript("image");
+  for (const label of ["create image", "制作图片", "生成图片", "创建图片", "toolbox"]) {
+    assert.equal(imageScript.includes(label), true, `expected toggle script to include ${label}`);
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), "lychee-toggle-retry-"));
+  const store = new LocalStore(dir);
+  const engine = new CdpGeminiEngine({ pollIntervalMs: 10, settlePolls: 1 });
+  let toggleAttempts = 0;
+  let submitted = false;
+
+  const { client, tab } = await createMockTab((command, sock) => {
+    if (command.method === "Network.getCookies") {
+      sock.reply(command, { cookies: [{ name: "SID" }] });
+      return;
+    }
+    if (command.method === "Runtime.evaluate") {
+      const expr = command.params?.expression ?? "";
+      if (expr.startsWith("({ url:")) {
+        sock.reply(command, { result: { value: { url: "https://gemini.google.com/app" } } });
+      } else if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+        sock.reply(command, {
+          result: {
+            value: {
+              url: "https://gemini.google.com/app",
+              title: "Gemini",
+              bodyText: "",
+              hasComposer: true,
+              hasSignInLink: false,
+              captchaDom: "",
+            },
+          },
+        });
+      } else if (expr.includes("create image")) {
+        toggleAttempts++;
+        sock.reply(command, {
+          result: {
+            value: toggleAttempts === 1
+              ? { found: false, active: false }
+              : { found: true, active: true },
+          },
+        });
+      } else if (expr.includes("composer_missing")) {
+        submitted = true;
+        sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+      } else if (expr.includes("responseCount")) {
+        sock.reply(command, {
+          result: {
+            value: {
+              url: submitted ? "https://gemini.google.com/app/imgretry1" : "https://gemini.google.com/app",
+              title: "Gemini",
+              bodyText: "",
+              hasComposer: true,
+              hasSignInLink: false,
+              captchaDom: "",
+              isStreaming: false,
+              responseCount: submitted ? 1 : 0,
+              domText: submitted ? "Rendered image ready." : "",
+              domImages: submitted ? [{ url: "data:image/png;base64,AQIDBA==", alt: "ok" }] : [],
+              quotaBanner: "",
+            },
+          },
+        });
+      } else {
+        sock.reply(command, { result: { value: true } });
+      }
+      return;
+    }
+    sock.reply(command, {});
+  });
+
+  try {
+    const result = await engine.sendTurn(tab, {
+      prompt: "Draw star",
+      options: { image: true },
+      timeoutMs: 5_000,
+    }, store, new AbortController().signal);
+    assert.equal(toggleAttempts, 2);
+    assert.equal(result.images.length, 1);
   } finally {
     client.dispose();
     await rm(dir, { recursive: true, force: true });
