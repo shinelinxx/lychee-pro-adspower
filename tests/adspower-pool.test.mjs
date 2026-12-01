@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { LycheeError } from "../server/errors.ts";
+import { GeminiProfileError } from "../server/adspower/geminiEngine.ts";
+import { AdsPowerBackend } from "../server/adspower/pool.ts";
+import { LocalStore } from "../server/adspower/store.ts";
+
+function createHarness({ profileIds = ["prof1", "prof2"], active = ["prof1"], engineSend, now }) {
+  let disposed = false;
+  const allowSet = new Set(profileIds);
+  const activeMap = new Map(active.map((id) => [id, { debugPort: 9222 }]));
+
+  const api = {
+    assertAllowed(id) {
+      if (!allowSet.has(id)) {
+        throw new LycheeError("configuration", "Select an AdsPower Profile from the configured allowlist.");
+      }
+    },
+    async health() {
+      return { ok: true, mode: "adspower-cdp" };
+    },
+    async activeProfiles() {
+      return activeMap;
+    },
+  };
+
+  const tabPool = {
+    async withTab(profileId, run, signal) {
+      return run({ profileId, isOpen: true }, signal ?? new AbortController().signal);
+    },
+    dispose() {
+      disposed = true;
+    },
+  };
+
+  const engine = {
+    async probeLogin() {
+      return { state: "ready" };
+    },
+    async sendTurn(tab, request, store, signal) {
+      return engineSend(tab.profileId, request, store, signal);
+    },
+  };
+
+  return { api, tabPool, engine, isDisposed: () => disposed };
+}
+
+test("AdsPowerBackend maps account statuses, rejects non-gemini groups, and persists history", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-pool-"));
+  try {
+    const store = new LocalStore(dir);
+    let clock = 1_700_000_000_000;
+    const calls = [];
+    const harness = createHarness({
+      profileIds: ["prof1", "prof2"],
+      active: ["prof1"],
+      now: () => clock,
+      engineSend: async (profileId, req) => {
+        calls.push({ profileId, nativeUrl: req.nativeUrl });
+        return {
+          text: `Reply from ${profileId}`,
+          citations: [],
+          images: [],
+          nativeUrl: `https://gemini.google.com/app/thread_${profileId}`,
+        };
+      },
+    });
+
+    const backend = new AdsPowerBackend({
+      api: harness.api,
+      tabPool: harness.tabPool,
+      store,
+      profileIds: ["prof1", "prof2"],
+      engine: harness.engine,
+      now: () => clock,
+    });
+
+    const health = await backend.health();
+    assert.deepEqual(health, { ok: true, mode: "adspower-cdp", endpoints: ["adspower-cdp"] });
+
+    const initialAccounts = await backend.accounts();
+    assert.equal(initialAccounts[0].status, "ready");
+    assert.equal(initialAccounts[1].status, "sleeping");
+    assert.match(initialAccounts[1].label, /休眠/);
+
+    // Reject non-gemini groupId with clear guidance
+    await assert.rejects(
+      () => backend.send({ text: "Hi", groupId: "chatgpt", timeoutMs: 5_000 }),
+      (err) => err?.kind === "configuration" && /首期仅支持 Gemini/.test(err.message),
+    );
+
+    // Reject non-allowlisted accountId
+    await assert.rejects(
+      () => backend.send({ text: "Hi", accountId: "unlisted_biz_profile", timeoutMs: 5_000 }),
+      (err) => err?.kind === "configuration",
+    );
+
+    // First turn picks ready prof1 and persists conversation + nativeUrl
+    const msg1 = await backend.send({ text: "Hello", groupId: "gemini", timeoutMs: 5_000 });
+    assert.equal(msg1.accountId, "prof1");
+    assert.equal(msg1.nativeUrl, "https://gemini.google.com/app/thread_prof1");
+
+    // Follow-up reuses prof1 and passes nativeUrl
+    const msg2 = await backend.send({ text: "Follow-up", conversationId: msg1.conversationId, timeoutMs: 5_000 });
+    assert.equal(msg2.accountId, "prof1");
+    assert.equal(calls[1].nativeUrl, "https://gemini.google.com/app/thread_prof1");
+
+    const convs = await backend.conversations();
+    assert.equal(convs.length, 1);
+    const msgs = await backend.messages(msg1.conversationId);
+    assert.equal(msgs.length, 4);
+
+    backend.dispose();
+    assert.equal(harness.isDisposed(), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AdsPowerBackend auto-fails over on captcha/needs_login/cooldown unless strict or partial output", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-failover-"));
+  try {
+    const store = new LocalStore(dir);
+    let clock = 1_700_000_000_000;
+    const attempted = [];
+
+    const harness = createHarness({
+      profileIds: ["prof1", "prof2", "prof3"],
+      active: ["prof1"],
+      engineSend: async (profileId) => {
+        attempted.push(profileId);
+        if (profileId === "prof1") {
+          throw new GeminiProfileError("captcha", "检测到人机验证", { hasOutput: false });
+        }
+        if (profileId === "prof2") {
+          throw new GeminiProfileError("cooldown", "限额冷却", { hasOutput: false, cooldownUntil: clock + 60_000 });
+        }
+        return { text: "Recovered on prof3", citations: [], images: [] };
+      },
+    });
+
+    const backend = new AdsPowerBackend({
+      api: harness.api,
+      tabPool: harness.tabPool,
+      store,
+      profileIds: ["prof1", "prof2", "prof3"],
+      engine: harness.engine,
+      now: () => clock,
+    });
+
+    const reply = await backend.send({ text: "Test failover", timeoutMs: 5_000 });
+    assert.equal(reply.accountId, "prof3");
+    assert.deepEqual(attempted, ["prof1", "prof2", "prof3"]);
+
+    // Verify prof1 marked needs_login (with captcha hint) and prof2 marked cooldown
+    const accounts = await backend.accounts();
+    assert.equal(accounts.find((a) => a.id === "prof1")?.status, "needs_login");
+    assert.match(accounts.find((a) => a.id === "prof1")?.label ?? "", /人机验证/);
+    assert.equal(accounts.find((a) => a.id === "prof2")?.status, "cooldown");
+    assert.equal(accounts.find((a) => a.id === "prof2")?.cooldownUntil, clock + 60_000);
+
+    // Advance clock past cooldown -> prof2 automatically recovers from cooldown
+    clock += 61_000;
+    const afterCooldown = await backend.accounts();
+    assert.equal(afterCooldown.find((a) => a.id === "prof2")?.status, "sleeping");
+
+    // Strict mode locks to prof1 and does not failover
+    await assert.rejects(
+      () => backend.send({ text: "Strict test", accountId: "prof1", strict: true, timeoutMs: 5_000 }),
+      (err) => err instanceof GeminiProfileError && err.profileReason === "captcha",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AdsPowerBackend does not failover when partial output was already produced", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-partial-"));
+  try {
+    const store = new LocalStore(dir);
+    const attempted = [];
+    const harness = createHarness({
+      profileIds: ["prof1", "prof2"],
+      active: ["prof1", "prof2"],
+      engineSend: async (profileId) => {
+        attempted.push(profileId);
+        throw new GeminiProfileError("cooldown", "Mid-stream quota", { hasOutput: true });
+      },
+    });
+
+    const backend = new AdsPowerBackend({
+      api: harness.api,
+      tabPool: harness.tabPool,
+      store,
+      profileIds: ["prof1", "prof2"],
+      engine: harness.engine,
+    });
+
+    await assert.rejects(
+      () => backend.send({ text: "Partial", timeoutMs: 5_000 }),
+      (err) => err instanceof GeminiProfileError && err.hasOutput,
+    );
+    assert.deepEqual(attempted, ["prof1"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AdsPowerBackend rejects send when allowlist is empty", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-empty-"));
+  try {
+    const store = new LocalStore(dir);
+    const harness = createHarness({
+      profileIds: [],
+      active: [],
+      engineSend: async () => ({ text: "unreachable", citations: [], images: [] }),
+    });
+    const backend = new AdsPowerBackend({
+      api: harness.api,
+      tabPool: harness.tabPool,
+      store,
+      profileIds: [],
+      engine: harness.engine,
+    });
+    assert.deepEqual(await backend.accounts(), []);
+    await assert.rejects(
+      () => backend.send({ text: "Hi", timeoutMs: 5_000 }),
+      (err) => err?.kind === "configuration" && /尚未配置白名单/.test(err.message),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

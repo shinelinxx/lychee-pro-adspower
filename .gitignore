@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Runtime & workspace image mirrors
+.lychee-images/
+
+# OS & environment files
+.DS_Store
+.env
+.env.*
+*.log
+
+# Internal governance, specs, QA reports & runtime evidence
+.company/
+AGENTS.md
+docs/prd/
+docs/qa/
+tests/evidence/

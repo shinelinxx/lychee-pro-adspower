@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  cleanGeminiDomText,
+  detectCaptchaSignal,
+  detectLoginSignal,
+  detectQuotaSignal,
+  hasImageGenerationPlaceholder,
+  parseCooldownUntil,
+  parseGeminiChannelFrames,
+  parseGeminiPayload,
+  parseGeminiProcessSessionFrames,
+  parseGeminiStreamGenerate,
+  stripImagePlaceholders,
+} from "../server/adspower/geminiParser.ts";
+
+test("parseGeminiStreamGenerate extracts text, thinking, citations, images, and conversation id", () => {
+  const inner1 = JSON.stringify([
+    null,
+    ["c_abc12345", "r_resp01"],
+    null,
+    null,
+    [
+      [
+        "rc_1",
+        ["Hello **world**"],
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        [
+          ["https://example.com/doc", "Example Doc", "A helpful summary"],
+          ["https://lh3.googleusercontent.com/gg/image123=s1024", "Generated cat"],
+        ],
+        ...Array(24).fill(null),
+        [["Thinking step 1 -> step 2"]],
+      ],
+    ],
+  ]);
+  const raw = [
+    ")]}'",
+    "",
+    String(inner1.length + 20),
+    JSON.stringify([["wrb.fr", null, inner1]]),
+  ].join("\n");
+
+  const parsed = parseGeminiStreamGenerate(raw);
+  assert.equal(parsed.text, "Hello **world**");
+  assert.equal(parsed.thinking, "Thinking step 1 -> step 2");
+  assert.equal(parsed.conversationRemoteId, "c_abc12345");
+  assert.equal(parsed.responseRemoteId, "r_resp01");
+  assert.equal(parsed.citations.length, 1);
+  assert.equal(parsed.citations[0].url, "https://example.com/doc");
+  assert.equal(parsed.citations[0].title, "Example Doc");
+  assert.equal(parsed.images.length, 1);
+  assert.equal(parsed.images[0].url, "https://lh3.googleusercontent.com/gg/image123=s1024");
+  assert.equal(parsed.quotaExceeded, false);
+});
+
+test("parseGeminiStreamGenerate detects wrb.fr quota error code", () => {
+  const raw = [
+    ")]}'",
+    JSON.stringify([["wrb.fr", null, null, null, null, [1037]]]),
+  ].join("\n");
+  const parsed = parseGeminiStreamGenerate(raw);
+  assert.equal(parsed.errorCode, 1037);
+  assert.equal(parsed.quotaExceeded, true);
+});
+
+test("parseGeminiChannelFrames parses 2026-11 SSE long-connection frames", () => {
+  const raw = [
+    'data: {"conversationId":"c_chan99","delta":"Part 1 "}',
+    'data: {"delta":"Part 2","thinking":"Deep reasoning"}',
+    'data: {"citations":[{"url":"https://docs.example.org","title":"Docs"}],"images":[{"url":"https://lh3.googleusercontent.com/gen/a.png","alt":"Chart"}]}',
+    "data: [DONE]",
+  ].join("\n");
+
+  const parsed = parseGeminiChannelFrames(raw);
+  assert.equal(parsed.text, "Part 1 Part 2");
+  assert.equal(parsed.thinking, "Deep reasoning");
+  assert.equal(parsed.conversationRemoteId, "c_chan99");
+  assert.equal(parsed.citations[0]?.url, "https://docs.example.org");
+  assert.equal(parsed.images[0]?.url, "https://lh3.googleusercontent.com/gen/a.png");
+
+  const unified = parseGeminiPayload(raw);
+  assert.equal(unified.text, "Part 1 Part 2");
+  assert.equal(unified.conversationRemoteId, "c_chan99");
+});
+
+test("cleanGeminiDomText strips UI chrome and leading prompt echo", () => {
+  const dom = [
+    "Explain quantum tunneling",
+    "Show thinking",
+    "Quantum tunneling is a quantum mechanical phenomenon.",
+    "Copy",
+    "Regenerate",
+    "显示思路",
+    "分享和导出",
+  ].join("\n");
+  const cleaned = cleanGeminiDomText(dom, "Explain quantum tunneling");
+  assert.equal(cleaned, "Quantum tunneling is a quantum mechanical phenomenon.");
+});
+
+test("signal detectors identify captcha, login, quota, and cooldown durations", () => {
+  assert.ok(detectCaptchaSignal({ url: "https://challenges.cloudflare.com/cdn-cgi", title: "Just a moment..." }));
+  assert.ok(detectCaptchaSignal({ url: "https://www.google.com/sorry/index", bodyText: "unusual traffic from your computer" }));
+  assert.ok(detectCaptchaSignal({ bodyText: "请完成人机验证以继续" }));
+  assert.equal(detectCaptchaSignal({ url: "https://gemini.google.com/app", title: "Gemini", bodyText: "Hello" }), undefined);
+
+  assert.equal(detectLoginSignal({ url: "https://accounts.google.com/v3/signin", hasComposer: false }), true);
+  assert.equal(detectLoginSignal({ url: "https://gemini.google.com/app", hasAuthCookie: false, hasSignInLink: true, hasComposer: true }), true);
+  assert.equal(detectLoginSignal({ url: "https://gemini.google.com/app", hasAuthCookie: true, hasSignInLink: false, hasComposer: true }), false);
+
+  assert.equal(detectQuotaSignal({ status: 429 }), true);
+  assert.equal(detectQuotaSignal({ text: "You have reached your usage limit. Try again in 30 minutes." }), true);
+  assert.equal(detectQuotaSignal({ text: "请求过于频繁，请稍后再试" }), true);
+  assert.equal(detectQuotaSignal({ status: 200, text: "Normal response" }), false);
+
+  const now = 1_700_000_000_000;
+  assert.equal(parseCooldownUntil("Try again in 30 minutes", now), now + 30 * 60_000);
+  assert.equal(parseCooldownUntil("请等待 2 小时后再试", now), now + 2 * 60 * 60_000);
+  assert.equal(parseCooldownUntil("Rate limited", now), now + 60 * 60_000);
+});
+
+function encodeVarint(value) {
+  const bytes = [];
+  let v = value >>> 0;
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  bytes.push(v);
+  return Buffer.from(bytes);
+}
+
+function protoVarint(field, value) {
+  return Buffer.concat([encodeVarint((field << 3) | 0), encodeVarint(value)]);
+}
+
+function protoBytes(field, payload) {
+  const buf = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
+  return Buffer.concat([encodeVarint((field << 3) | 2), encodeVarint(buf.length), buf]);
+}
+
+test("parseGeminiProcessSessionFrames decodes 2026-12 protobuf channel frames and filters favicon/internal URLs", () => {
+  const cand = Buffer.concat([
+    protoBytes(1, "rc_proto1"),
+    protoBytes(2, protoBytes(1, "The capital of France is Paris.")),
+    protoBytes(12, Buffer.concat([
+      protoBytes(1, "https://en.wikipedia.org/wiki/Paris"),
+      protoBytes(2, "https://t2.gstatic.com/faviconV2?url=https://en.wikipedia.org/&client=BARD"),
+      protoBytes(3, "https://www.gstatic.com/images/branding/productlogos/googleg.png"),
+      protoBytes(4, "https://encrypted-tbn0.gstatic.com/favicon-tbn?q=tbn:mock"),
+      protoBytes(5, "https://drive-thirdparty.googleusercontent.com/32/type/text/code"),
+      protoBytes(6, "https://lh3.googleusercontent.com/gg/generated-sample.png"),
+    ])),
+    protoBytes(37, protoBytes(1, "Checked geography facts.")),
+  ]);
+  const payload = Buffer.concat([
+    protoBytes(2, Buffer.concat([protoBytes(1, "c_proto123"), protoBytes(2, "r_proto456")])),
+    protoBytes(5, cand),
+    protoBytes(43, "4 Neon"),
+  ]);
+  const envelope = protoBytes(
+    2,
+    Buffer.concat([
+      protoVarint(1, 5),
+      protoBytes(7, protoBytes(1, protoBytes(4, protoBytes(4, payload)))),
+    ]),
+  );
+  const raw = `14\n[[1,["noop"]]]\n200\n[[5,[${JSON.stringify(envelope.toString("base64"))}]]]\n`;
+
+  const parsed = parseGeminiProcessSessionFrames(raw);
+  assert.equal(parsed.text, "The capital of France is Paris.");
+  assert.equal(parsed.thinking, "Checked geography facts.");
+  assert.equal(parsed.conversationRemoteId, "c_proto123");
+  assert.equal(parsed.responseRemoteId, "r_proto456");
+  assert.equal(parsed.model, "4 Neon");
+  assert.equal(parsed.complete, true);
+  assert.deepEqual(parsed.citations, [{ url: "https://en.wikipedia.org/wiki/Paris" }]);
+  assert.deepEqual(parsed.images, [{ url: "https://lh3.googleusercontent.com/gg/generated-sample.png" }]);
+
+  const unified = parseGeminiPayload(raw);
+  assert.equal(unified.text, "The capital of France is Paris.");
+  assert.equal(unified.complete, true);
+  assert.equal(unified.model, "4 Neon");
+});
+
+test("hasImageGenerationPlaceholder and stripImagePlaceholders remove placeholder links while keeping captions", () => {
+  const bare = "http://googleusercontent.com/image_generation_content/0_1065";
+  assert.equal(hasImageGenerationPlaceholder(bare), true);
+  assert.equal(stripImagePlaceholders(bare), "");
+
+  const withCaption = "Here is your blue geometric circle:\n\n![AI generated](https://googleusercontent.com/image_generation_content/1_42)\n\nHope you like it!";
+  assert.equal(hasImageGenerationPlaceholder(withCaption), true);
+  assert.equal(stripImagePlaceholders(withCaption), "Here is your blue geometric circle:\n\nHope you like it!");
+
+  const plain = "Just a normal text answer with https://example.com/photo.png";
+  assert.equal(hasImageGenerationPlaceholder(plain), false);
+  assert.equal(stripImagePlaceholders(plain), plain);
+});

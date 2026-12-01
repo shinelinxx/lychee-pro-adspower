@@ -1,0 +1,8 @@
+{
+  "id": "lychee-pro",
+  "name": "LycheePro（AdsPower版）",
+  "description": "在 Paseo Agent 中通过内置 AdsPower CDP（Gemini）或外部荔枝Pro 端口接入网页 AI 多账号池。",
+  "requirements": {
+    "paseo": ">=0.18.1"
+  }
+}
