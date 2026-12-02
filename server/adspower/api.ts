@@ -32,6 +32,7 @@ export interface AdsPowerProfileSummary {
 }
 
 const minimumRequestIntervalMs = 1_100;
+const defaultActiveListCacheTtlMs = 2_500;
 const defaultBaseUrl = "http://127.0.0.1:50325";
 const readTimeoutMs = 5_000;
 const startTimeoutMs = 60_000;
@@ -42,10 +43,16 @@ export interface AdsPowerDebugger {
   debugPort?: number;
 }
 
+export interface ActiveListQueryOptions {
+  forceRefresh?: boolean;
+}
+
 interface AdsPowerApiOptions {
   baseUrl?: string;
   apiKey?: string;
   profileIds?: string | readonly string[];
+  activeListCacheTtlMs?: number;
+  now?: () => number;
 }
 
 function badReply() {
@@ -78,8 +85,17 @@ export class AdsPowerApi {
   private readonly origin: URL;
   readonly #authorization?: string;
   private readonly profileIds: ReadonlySet<string>;
+  private readonly activeListCacheTtlMs: number;
+  private readonly now: () => number;
+  private activeListCache?: { list: readonly unknown[]; expiresAt: number };
 
-  constructor({ baseUrl = defaultBaseUrl, apiKey, profileIds = [] }: AdsPowerApiOptions = {}) {
+  constructor({
+    baseUrl = defaultBaseUrl,
+    apiKey,
+    profileIds = [],
+    activeListCacheTtlMs = defaultActiveListCacheTtlMs,
+    now = () => performance.now(),
+  }: AdsPowerApiOptions = {}) {
     const origin = baseUrlSchema.safeParse(baseUrl);
     if (!origin.success) throw new LycheeError("configuration", "The AdsPower address must be a loopback HTTP origin.");
     this.origin = new URL(origin.data);
@@ -91,6 +107,8 @@ export class AdsPowerApi {
     }
     if (key) this.#authorization = `Bearer ${key}`;
     this.profileIds = new Set(typeof profileIds === "string" ? parseProfileIds(profileIds) : validateProfileIds(profileIds));
+    this.activeListCacheTtlMs = Math.max(0, activeListCacheTtlMs);
+    this.now = now;
   }
 
   assertAllowed(profileId: string) {
@@ -99,8 +117,8 @@ export class AdsPowerApi {
     }
   }
 
-  async health(signal?: AbortSignal) {
-    await this.readActiveList(signal);
+  async health(signal?: AbortSignal, options?: ActiveListQueryOptions) {
+    await this.readActiveList(signal, options);
     return { ok: true, mode: "adspower-cdp" as const };
   }
 
@@ -109,11 +127,14 @@ export class AdsPowerApi {
    * Always performs exactly one Local API request (even when the allowlist is empty)
    * so offline/error detection matches `health()` without paying a second throttle slot.
    */
-  async healthAndActiveProfiles(signal?: AbortSignal): Promise<{
+  async healthAndActiveProfiles(
+    signal?: AbortSignal,
+    options?: ActiveListQueryOptions,
+  ): Promise<{
     health: { ok: true; mode: "adspower-cdp" };
     active: ReadonlyMap<string, AdsPowerDebugger>;
   }> {
-    const list = await this.readActiveList(signal);
+    const list = await this.readActiveList(signal, options);
     const active = this.profileIds.size > 0
       ? this.extractActiveProfiles(list, this.profileIds)
       : new Map<string, AdsPowerDebugger>();
@@ -146,21 +167,29 @@ export class AdsPowerApi {
     return summaries;
   }
 
-  async activeProfiles(signal?: AbortSignal): Promise<ReadonlyMap<string, AdsPowerDebugger>> {
-    return this.readActiveProfiles(this.profileIds, signal);
+  async activeProfiles(signal?: AbortSignal, options?: ActiveListQueryOptions): Promise<ReadonlyMap<string, AdsPowerDebugger>> {
+    return this.readActiveProfiles(this.profileIds, signal, options);
   }
 
-  async activeProfile(profileId: string, signal?: AbortSignal): Promise<AdsPowerDebugger | undefined> {
+  async activeProfile(
+    profileId: string,
+    signal?: AbortSignal,
+    options?: ActiveListQueryOptions,
+  ): Promise<AdsPowerDebugger | undefined> {
     this.assertAllowed(profileId);
-    return (await this.readActiveProfiles(new Set([profileId]), signal)).get(profileId);
+    return (await this.readActiveProfiles(new Set([profileId]), signal, options)).get(profileId);
   }
 
-  private async readActiveProfiles(ids: ReadonlySet<string>, signal?: AbortSignal) {
+  private async readActiveProfiles(
+    ids: ReadonlySet<string>,
+    signal?: AbortSignal,
+    options?: ActiveListQueryOptions,
+  ) {
     if (ids.size === 0) {
       if (signal) checkCancellation(signal);
       return new Map<string, AdsPowerDebugger>();
     }
-    const list = await this.readActiveList(signal);
+    const list = await this.readActiveList(signal, options);
     return this.extractActiveProfiles(list, ids);
   }
 
@@ -184,13 +213,29 @@ export class AdsPowerApi {
     if (!result.success || (result.data.user_id !== undefined && result.data.user_id !== profileId)) {
       throw badReply();
     }
+    this.activeListCache = undefined;
     return readDebugger(data);
   }
 
-  private async readActiveList(signal?: AbortSignal) {
+  private async readActiveList(signal?: AbortSignal, options?: ActiveListQueryOptions) {
+    if (
+      !options?.forceRefresh
+      && this.activeListCacheTtlMs > 0
+      && this.activeListCache
+      && this.now() < this.activeListCache.expiresAt
+    ) {
+      if (signal) checkCancellation(signal);
+      return this.activeListCache.list;
+    }
     const data = await this.request("/api/v1/browser/local-active", readTimeoutMs, signal);
     const parsed = activeListSchema.safeParse(data);
     if (!parsed.success) throw badReply();
+    if (this.activeListCacheTtlMs > 0) {
+      this.activeListCache = {
+        list: parsed.data.list,
+        expiresAt: this.now() + this.activeListCacheTtlMs,
+      };
+    }
     return parsed.data.list;
   }
 

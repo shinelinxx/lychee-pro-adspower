@@ -20,10 +20,12 @@ import { TabPool } from "./tabPool.ts";
 
 const defaultDataDir = join(homedir(), ".paseo", "plugin-data", "lychee-pro");
 const defaultCooldownMs = 60 * 60_000;
+const defaultNeedsLoginRecoveryMs = 10 * 60_000;
 
 interface ProfileRuntimeState {
   status: "ready" | "cooldown" | "needs_login" | "error";
   cooldownUntil?: number;
+  updatedAt?: number;
   captcha?: boolean;
   reason?: string;
 }
@@ -35,6 +37,7 @@ export interface AdsPowerBackendDeps {
   profileIds: readonly string[];
   engine?: GeminiEngine;
   now?: () => number;
+  needsLoginRecoveryMs?: number;
 }
 
 export interface CreateAdsPowerBackendOptions {
@@ -45,6 +48,8 @@ export interface CreateAdsPowerBackendOptions {
   socketFactory?: CdpSocketFactory;
   engine?: GeminiEngine;
   now?: () => number;
+  needsLoginRecoveryMs?: number;
+  activeListCacheTtlMs?: number;
 }
 
 function buildAssistantBlocks(result: GeminiTurnResult): LycheeBlock[] {
@@ -75,8 +80,10 @@ export class AdsPowerBackend implements LycheeBackend {
   private readonly profileIds: readonly string[];
   private readonly engine: GeminiEngine;
   private readonly now: () => number;
+  private readonly needsLoginRecoveryMs: number;
   private readonly runtimeStates = new Map<string, ProfileRuntimeState>();
   private readonly inFlight = new Set<string>();
+  private rrCursor = 0;
 
   constructor(deps: AdsPowerBackendDeps) {
     this.api = deps.api;
@@ -85,19 +92,24 @@ export class AdsPowerBackend implements LycheeBackend {
     this.profileIds = [...new Set(deps.profileIds)];
     this.engine = deps.engine ?? new CdpGeminiEngine();
     this.now = deps.now ?? (() => Date.now());
+    this.needsLoginRecoveryMs = Math.max(0, deps.needsLoginRecoveryMs ?? defaultNeedsLoginRecoveryMs);
   }
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
-    const result = await this.api.health(signal);
+    const result = await this.api.health(signal, { forceRefresh: true });
     return { ok: result.ok, mode: "adspower-cdp", endpoints: ["adspower-cdp"] };
   }
 
   async poolSnapshot(signal?: AbortSignal): Promise<BackendPoolSnapshot> {
-    const { health, active } = await this.api.healthAndActiveProfiles(signal);
+    const { health, active } = await this.api.healthAndActiveProfiles(signal, { forceRefresh: true });
     return {
       health: { ok: health.ok, mode: health.mode, endpoints: ["adspower-cdp"] },
       accounts: this.buildAccountsFromActive(active),
     };
+  }
+
+  resetAccountStates(): void {
+    this.runtimeStates.clear();
   }
 
   async accounts(signal?: AbortSignal): Promise<Account[]> {
@@ -138,16 +150,20 @@ export class AdsPowerBackend implements LycheeBackend {
       }
 
       if (runtime?.status === "needs_login") {
-        const hint = runtime.captcha
-          ? "需要完成人机验证，请前往 AdsPower 对应窗口手动处理"
-          : "需要登录，请前往 AdsPower 对应窗口手动处理";
-        return {
-          id: profileId,
-          platform: "gemini",
-          label: `${profileId} (${hint})`,
-          enabled: true,
-          status: "needs_login",
-        };
+        if (this.isNeedsLoginExpired(runtime, currentNow)) {
+          this.runtimeStates.delete(profileId);
+        } else {
+          const hint = runtime.captcha
+            ? "需要完成人机验证，请前往 AdsPower 对应窗口手动处理"
+            : "需要登录，请前往 AdsPower 对应窗口手动处理";
+          return {
+            id: profileId,
+            platform: "gemini",
+            label: `${profileId} (${hint})`,
+            enabled: true,
+            status: "needs_login",
+          };
+        }
       }
 
       if (runtime?.status === "error") {
@@ -238,9 +254,16 @@ export class AdsPowerBackend implements LycheeBackend {
             timeoutMs: payload.timeoutMs,
           }, this.store, tabSignal),
           signal,
+          { resolvedEndpoint: active.get(profileId) },
         );
 
         this.runtimeStates.set(profileId, { status: "ready" });
+        if (!payload.accountId && !existingConv && this.profileIds.length > 1) {
+          const succeededIdx = this.profileIds.indexOf(profileId);
+          if (succeededIdx >= 0) {
+            this.rrCursor = (succeededIdx + 1) % this.profileIds.length;
+          }
+        }
 
         const now = this.now();
         const userMessage: LycheeMessage = {
@@ -324,21 +347,40 @@ export class AdsPowerBackend implements LycheeBackend {
     }
     this.runtimeStates.set(profileId, {
       status: "needs_login",
+      updatedAt: this.now(),
       captcha: error.profileReason === "captcha",
       reason: error.message,
     });
+  }
+
+  private isNeedsLoginExpired(runtime: ProfileRuntimeState, currentNow: number): boolean {
+    if (runtime.status !== "needs_login" || runtime.updatedAt == null) return false;
+    return currentNow - runtime.updatedAt >= this.needsLoginRecoveryMs;
   }
 
   private isEligible(profileId: string): boolean {
     if (this.inFlight.has(profileId)) return false;
     const runtime = this.runtimeStates.get(profileId);
     if (!runtime) return true;
-    if (runtime.status === "needs_login") return false;
+    const currentNow = this.now();
+    if (runtime.status === "needs_login") {
+      if (this.isNeedsLoginExpired(runtime, currentNow)) {
+        this.runtimeStates.delete(profileId);
+        return true;
+      }
+      return false;
+    }
     if (runtime.status === "cooldown") {
-      if (runtime.cooldownUntil && runtime.cooldownUntil > this.now()) return false;
+      if (runtime.cooldownUntil && runtime.cooldownUntil > currentNow) return false;
       this.runtimeStates.delete(profileId);
     }
     return true;
+  }
+
+  private rotatedProfileIds(): string[] {
+    if (this.profileIds.length <= 1) return [...this.profileIds];
+    const start = this.rrCursor % this.profileIds.length;
+    return [...this.profileIds.slice(start), ...this.profileIds.slice(0, start)];
   }
 
   private selectCandidates(
@@ -346,8 +388,9 @@ export class AdsPowerBackend implements LycheeBackend {
     existingConv: Conversation | undefined,
     active: ReadonlyMap<string, unknown>,
   ): string[] {
-    const othersSorted = (exclude?: string) => {
-      const eligible = this.profileIds.filter((id) => id !== exclude && this.isEligible(id));
+    const othersSorted = (exclude?: string, useRoundRobin = false) => {
+      const baseOrder = useRoundRobin ? this.rotatedProfileIds() : this.profileIds;
+      const eligible = baseOrder.filter((id) => id !== exclude && this.isEligible(id));
       const ready = eligible.filter((id) => active.has(id));
       const sleeping = eligible.filter((id) => !active.has(id));
       return [...ready, ...sleeping];
@@ -368,7 +411,14 @@ export class AdsPowerBackend implements LycheeBackend {
       }
     }
 
-    return othersSorted();
+    const candidates = othersSorted(undefined, true);
+    if (candidates.length > 0 && this.profileIds.length > 1) {
+      const pickedIdx = this.profileIds.indexOf(candidates[0]);
+      if (pickedIdx >= 0) {
+        this.rrCursor = (pickedIdx + 1) % this.profileIds.length;
+      }
+    }
+    return candidates;
   }
 
   private unavailablePoolError(): LycheeError {
@@ -407,6 +457,7 @@ export function createAdsPowerBackend(options: CreateAdsPowerBackendOptions = {}
     baseUrl: options.baseUrl,
     apiKey: options.apiKey,
     profileIds,
+    activeListCacheTtlMs: options.activeListCacheTtlMs,
   });
   const tabPool = new TabPool(api, join(dataDir, "tabs"), options.socketFactory);
   const store = new LocalStore(dataDir);
@@ -417,5 +468,6 @@ export function createAdsPowerBackend(options: CreateAdsPowerBackendOptions = {}
     profileIds,
     engine: options.engine,
     now: options.now,
+    needsLoginRecoveryMs: options.needsLoginRecoveryMs,
   });
 }

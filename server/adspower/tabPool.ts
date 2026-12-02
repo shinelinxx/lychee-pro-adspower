@@ -50,7 +50,10 @@ export class TabPool {
   ) {}
 
   async withTab<T>(
-    profileId: string, run: (tab: CdpSession, signal: AbortSignal) => Promise<T>, signal?: AbortSignal,
+    profileId: string,
+    run: (tab: CdpSession, signal: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+    options?: { resolvedEndpoint?: AdsPowerDebugger },
   ): Promise<T> {
     this.api.assertAllowed(profileId);
     const operation = signal ? combineSignals(signal, this.lifetime.signal) : combineSignals(this.lifetime.signal);
@@ -63,7 +66,7 @@ export class TabPool {
     }
     const entry = profile;
     return entry.queue.run(operation, async () => {
-      const session = await this.getSession(profileId, entry, operation);
+      const session = await this.getSession(profileId, entry, operation, options?.resolvedEndpoint);
       const ended = new AbortController();
       const lease = combineSignals(this.lifetime.signal, ended.signal);
       const subscriptions = new Set<() => void>();
@@ -103,9 +106,33 @@ export class TabPool {
     this.profiles.clear();
   }
 
-  private async getSession(profileId: string, profile: ProfileTab, signal: AbortSignal): Promise<CdpSession> {
+  private async getSession(
+    profileId: string,
+    profile: ProfileTab,
+    signal: AbortSignal,
+    resolvedEndpoint?: AdsPowerDebugger,
+  ): Promise<CdpSession> {
     if (profile.session?.isOpen) return profile.session;
-    const endpoint = await this.api.activeProfile(profileId, signal) ?? await this.api.startProfile(profileId, signal);
+    if (resolvedEndpoint) {
+      try {
+        return await this.connectEndpoint(profileId, profile, resolvedEndpoint, signal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        // Pre-resolved endpoint may have gone stale (e.g. browser restarted); fall back to live probe.
+      }
+    }
+    const endpoint =
+      (await this.api.activeProfile(profileId, signal, { forceRefresh: true }))
+      ?? (await this.api.startProfile(profileId, signal));
+    return this.connectEndpoint(profileId, profile, endpoint, signal);
+  }
+
+  private async connectEndpoint(
+    profileId: string,
+    profile: ProfileTab,
+    endpoint: AdsPowerDebugger,
+    signal: AbortSignal,
+  ): Promise<CdpSession> {
     const address = await resolveBrowserAddress(endpoint, signal);
     const browser = await CdpClient.connect(address, { signal }, this.socketFactory);
     profile.browser = browser;

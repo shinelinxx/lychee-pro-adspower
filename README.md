@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Paseo Plugin](https://img.shields.io/badge/Paseo-%3E%3D0.18.1-emerald.svg)](https://getpaseo.com)
-[![Version](https://img.shields.io/badge/version-0.2.5-informational.svg)](https://github.com/shinelinxx/lychee-pro-adspower/releases/tag/v0.2.5)
+[![Version](https://img.shields.io/badge/version-0.2.6-informational.svg)](https://github.com/shinelinxx/lychee-pro-adspower/releases/tag/v0.2.6)
 
 面向 [Paseo](https://getpaseo.com)（`>= 0.18.1`）的网页 AI 多账号池插件（插件 ID：`lychee-pro`），支持 **内置 AdsPower CDP（Gemini，默认）** 与 **外部 LycheePro 控制端口（17322）** 双后端共存。通过统一工具接口（`lychee_ask`、`lychee_accounts`、`lychee_history`）与桌面端/手机端显式快捷入口，为 Paseo 前台 Agent 注入网页 AI 问答、多轮续聊、深度思考（Deep Think）、深度研究（Deep Research）、原生生图与附件上传能力。
 
@@ -43,7 +43,7 @@ paseo plugin ls
 |---|---|---|
 | **依赖前提** | 本机运行 AdsPower（Local API 默认 `127.0.0.1:50325`） | 本机运行桌面端荔枝Pro（开发控制端口默认 `127.0.0.1:17322`） |
 | **支持平台** | 首期聚焦 **Gemini** 网页端（后续按需扩展） | Gemini、ChatGPT、Claude、Grok、DeepSeek 等多平台池 |
-| **多账号池与自动切号** | 支持白名单多 Profile 状态机（`ready` / `sleeping` / `busy` / `cooldown` / `needs_login` / `error`），非 `strict` 模式下遇登录失效/人机验证/冷却且未产出正文时自动换号重试 | 由荔枝Pro 统一调度账号池与路由 |
+| **多账号池与自动切号** | 支持白名单多 Profile 状态机（`ready` / `sleeping` / `busy` / `cooldown` / `needs_login` / `error`）、新会话轮询负载均衡、`needs_login` 10 分钟自恢复与 0-Token 手动重置，非 `strict` 模式下遇登录失效/人机验证/冷却且未产出正文时自动换号重试 | 由荔枝Pro 统一调度账号池与路由 |
 | **核心能力** | 普通问答、多轮续聊、Deep Think、Deep Research、原生生图、本地附件上传（`DOM.setFileInputFiles`） | 问答、多轮续聊、Deep Think、搜索/研究、生图、附件上传 |
 | **会话与资产存储** | 插件数据目录原子持久化（`conversations.json` + `assets/`），生图自动镜像至工作区 `.lychee-images/` 原生渲染 | 复用荔枝Pro 历史会话与资产返回 |
 | **资源开销** | 纯 Node.js 零依赖 CDP 客户端，无额外 Electron 进程 | 依赖桌面端荔枝Pro 常驻 |
@@ -75,7 +75,7 @@ paseo plugin ls
 除 Agent 在合适时机自主调用工具外，插件提供零侧栏占用的多端显式入口：
 
 - **输入框正上方 `✨ Gemini` 胶囊菜单**（桌面端 & 手机端均直显）：
-  - 在每个活跃前台会话的输入框正上方显示紧凑 `Gemini` 胶囊，点击弹出原生菜单，支持一键预填「用 Gemini 问答 / Gemini 联网搜索 / Gemini 生图 / 请 Gemini 二审」前缀并聚焦输入框，或直接打开 **0-Token 账号池状态页**与插件设置页。
+  - 在每个活跃前台会话的输入框正上方显示紧凑 `Gemini` 胶囊，点击弹出原生菜单，支持一键预填「用 Gemini 问答 / Gemini 联网搜索 / Gemini 生图 / P图 / 请 Gemini 二审」前缀并聚焦输入框，或直接打开 **0-Token 账号池状态页**（支持 0-Token 重置异常账号状态）与插件设置页。
 - **`/gemini` 斜杠命令**（Agent 对话输入框）：
   - `/gemini <问题>`：显式调用 `lychee_ask` 问答。
   - `/gemini search <问题>`：显式调用 `lychee_ask`（`search: true`）联网搜索 / Deep Research。

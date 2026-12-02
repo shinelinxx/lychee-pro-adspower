@@ -12,10 +12,12 @@ import {
   type AdsPowerProfilesResult,
 } from "../shared/status.ts";
 import {
+  hasResettableAccountStates,
   PoolAccountGroups,
   PoolStatusOverview,
   resolveSettingsPoolContext,
   usePoolStatusQuery,
+  useResetAccountStates,
 } from "./poolStatus.tsx";
 
 const backendOptions: Array<{ value: BackendMode; label: string }> = [
@@ -309,6 +311,12 @@ function PoolPanel({
     settings,
     autoFetch: false,
   });
+  const resetMutation = useResetAccountStates({
+    hostId,
+    settings,
+  });
+  const busy = statusQuery.isFetching || resetMutation.isPending;
+  const canReset = hasResettableAccountStates(statusQuery.data, backendMode);
 
   return (
     <SettingsSection title="连接与账号池">
@@ -317,14 +325,26 @@ function PoolPanel({
           label="测试连接 & 刷新账号池"
           hint={backendMode === "adspower-cdp" ? "使用已保存的 AdsPower 配置与白名单。" : "使用已保存的 LycheePro 主机地址。"}
           actionLabel={statusQuery.isFetching ? "刷新中…" : "刷新"}
-          disabled={statusQuery.isFetching}
-          onPress={() => void statusQuery.refetch()}
+          disabled={busy}
+          onPress={() => {
+            resetMutation.reset();
+            void statusQuery.refetch();
+          }}
         />
+        {canReset && (
+          <SettingsAction
+            label="重置账号异常状态"
+            hint="0-Token 清除内存中的需登录/冷却/异常标记并立即刷新，不拉起浏览器。"
+            actionLabel={resetMutation.isPending ? "重置中…" : "重置状态并刷新"}
+            disabled={busy}
+            onPress={() => resetMutation.mutate()}
+          />
+        )}
         <PoolStatusOverview
           data={statusQuery.data}
           isPending={statusQuery.isPending}
           isFetching={statusQuery.isFetching}
-          isError={statusQuery.isError}
+          isError={statusQuery.isError || resetMutation.isError}
           dataUpdatedAt={statusQuery.dataUpdatedAt}
           theme={theme}
           fallbackMode={backendMode}

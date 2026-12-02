@@ -81,6 +81,22 @@ export function summarizeAccountCounts(accounts: readonly Account[]): string {
   return `${ready} 可用 / 共 ${accounts.length} 个账号${suffix}`;
 }
 
+export function hasResettableAccountStates(
+  data: PoolStatus | undefined,
+  fallbackMode?: BackendMode,
+): boolean {
+  if (!data || data.state !== "online") return false;
+  const effectiveMode = data.mode ?? fallbackMode;
+  if (effectiveMode !== "adspower-cdp") return false;
+  return data.accounts.some(
+    (account) =>
+      account.enabled &&
+      (account.status === "needs_login" ||
+        account.status === "error" ||
+        account.status === "cooldown"),
+  );
+}
+
 export function derivePoolRefreshView(input: PoolRefreshInput): PoolRefreshView {
   const hasData = input.data !== undefined;
   const formattedTime = hasData ? formatLastUpdated(input.dataUpdatedAt) : undefined;

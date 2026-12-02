@@ -518,17 +518,88 @@ export interface CdpGeminiEngineOptions {
   pollIntervalMs?: number;
   settlePolls?: number;
   imageSettleTimeoutMs?: number;
+  attachReadyTimeoutMs?: number;
+  attachFallbackDelayMs?: number;
+  attachSettleDelayMs?: number;
+  parsePayload?: typeof parseGeminiPayload;
 }
+
+interface AttachReadyPayload {
+  chipCount?: number;
+  hasChip: boolean;
+  uploading: boolean;
+  sendReady: boolean;
+}
+
+export const attachReadyScript = `(() => {
+  const composer = document.querySelector('input-area-v2, input-container, .input-area-container, .text-input-field, form');
+  const uploading = Boolean(
+    (composer && composer.querySelector('mat-progress-spinner, mat-progress-bar, [role="progressbar"], [aria-busy="true"], .uploading, .upload-progress'))
+    || document.querySelector('uploader-file-preview [role="progressbar"], uploader-file-preview mat-progress-spinner, uploader-file-preview mat-progress-bar')
+  );
+  const specificSelectors = [
+    'uploader-file-preview',
+    'file-preview',
+    '.file-preview-container',
+    '[data-test-id*="file-preview" i]',
+    '[data-test-id*="attachment" i]',
+    '[data-test-id*="uploaded" i]',
+    'button[aria-label*="Remove file" i]',
+    'button[aria-label*="Remove image" i]',
+    'button[aria-label*="Remove attachment" i]',
+    'button[aria-label*="移除" i]',
+    'button[aria-label*="删除附件" i]',
+    'button[aria-label*="删除文件" i]'
+  ];
+  const composerOnlySelectors = [
+    'img[src^="blob:"]',
+    'mat-chip'
+  ];
+  const matched = new Set();
+  const collect = (root, selectors) => {
+    if (!root) return;
+    for (const sel of selectors) {
+      if (typeof root.querySelectorAll === 'function') {
+        for (const el of root.querySelectorAll(sel)) matched.add(el);
+      } else if (typeof root.querySelector === 'function') {
+        const el = root.querySelector(sel);
+        if (el) matched.add(el);
+      }
+    }
+  };
+  if (composer) {
+    collect(composer, specificSelectors);
+    collect(composer, composerOnlySelectors);
+  } else {
+    collect(document, specificSelectors);
+  }
+  const chipCount = matched.size;
+  const hasChip = chipCount > 0;
+  const sendHost = document.querySelector('gem-icon-button.send-button');
+  const sendBtn = document.querySelector('button[aria-label*="Send" i], button[aria-label*="发送" i], button.send-button');
+  const hostReady = Boolean(sendHost && !sendHost.hasAttribute('disabled') && sendHost.getAttribute('aria-disabled') !== 'true');
+  const btnReady = Boolean(sendBtn && !sendBtn.hasAttribute('disabled') && sendBtn.getAttribute('aria-disabled') !== 'true');
+  const sendReady = (!sendHost && !sendBtn) ? true : (hostReady || btnReady);
+  return { chipCount, hasChip, uploading, sendReady };
+})()`;
 
 export class CdpGeminiEngine implements GeminiEngine {
   private readonly pollIntervalMs: number;
   private readonly settlePolls: number;
   private readonly imageSettleTimeoutMs: number;
+  private readonly attachReadyTimeoutMs: number;
+  private readonly attachFallbackDelayMs: number;
+  private readonly attachSettleDelayMs: number;
+  private readonly parsePayload: typeof parseGeminiPayload;
 
   constructor(options: CdpGeminiEngineOptions = {}) {
     this.pollIntervalMs = options.pollIntervalMs ?? 400;
     this.settlePolls = options.settlePolls ?? 2;
     this.imageSettleTimeoutMs = options.imageSettleTimeoutMs ?? 30_000;
+    this.attachReadyTimeoutMs = options.attachReadyTimeoutMs ?? 15_000;
+    this.attachFallbackDelayMs = options.attachFallbackDelayMs ?? 1_500;
+    this.attachSettleDelayMs = options.attachSettleDelayMs ?? 200;
+    this.parsePayload = options.parsePayload ?? parseGeminiPayload;
   }
 
   async probeLogin(tab: CdpSession, signal: AbortSignal): Promise<LoginProbeResult> {
@@ -648,6 +719,8 @@ export class CdpGeminiEngine implements GeminiEngine {
       let lastObservedText = "";
       let latestPoll: PollPayload | undefined;
       let imageWaitStartedAt: number | undefined;
+      let lastParsedChunkCount = 0;
+      let lastParsedNet: ReturnType<typeof parseGeminiPayload> | undefined;
 
       while (true) {
         if (turnSignal.aborted) {
@@ -657,8 +730,12 @@ export class CdpGeminiEngine implements GeminiEngine {
         }
 
         latestPoll = await this.evalValue<PollPayload>(tab, pollStateScript, turnSignal);
-        const combinedRaw = rawChunks.join("\n");
-        const parsedNet = combinedRaw ? parseGeminiPayload(combinedRaw) : undefined;
+        if (rawChunks.length !== lastParsedChunkCount) {
+          const combinedRaw = rawChunks.join("\n");
+          lastParsedNet = combinedRaw ? this.parsePayload(combinedRaw) : undefined;
+          lastParsedChunkCount = rawChunks.length;
+        }
+        const parsedNet = lastParsedNet;
         const domFallback = latestPoll && latestPoll.responseCount > baselineCount
           ? cleanGeminiDomText(latestPoll.domText, request.prompt)
           : "";
@@ -760,8 +837,12 @@ export class CdpGeminiEngine implements GeminiEngine {
       }
 
       // 7. Merge network parsed result + DOM fallback
-      const finalRaw = rawChunks.join("\n");
-      const parsed = finalRaw ? parseGeminiPayload(finalRaw) : {
+      if (rawChunks.length !== lastParsedChunkCount) {
+        const finalRaw = rawChunks.join("\n");
+        lastParsedNet = finalRaw ? this.parsePayload(finalRaw) : undefined;
+        lastParsedChunkCount = rawChunks.length;
+      }
+      const parsed = lastParsedNet ?? {
         text: "",
         citations: [],
         images: [],
@@ -1013,11 +1094,51 @@ export class CdpGeminiEngine implements GeminiEngine {
       throw new LycheeError("attachment", "未在 Gemini 页面找到文件上传控件（input[type=\"file\"]），无法挂载附件。");
     }
 
+    checkCancellation(signal);
+    const baselineState = await this.evalValue<AttachReadyPayload>(tab, attachReadyScript, signal).catch(() => undefined);
+    checkCancellation(signal);
+    const baselineChipCount =
+      typeof baselineState?.chipCount === "number"
+        ? baselineState.chipCount
+        : (baselineState?.hasChip ? 1 : 0);
+
     await tab.send("DOM.setFileInputFiles", { nodeId: inputNodeId, files: [...files] }, { signal });
     await this.evalValue(tab, `document.querySelector('.cdk-overlay-backdrop')?.click()`, signal).catch(() => {});
-    if (this.pollIntervalMs >= 50) {
+    checkCancellation(signal);
+
+    const startedAt = Date.now();
+    const stepMs = this.pollIntervalMs >= 50 ? Math.min(200, this.pollIntervalMs) : Math.max(5, this.pollIntervalMs);
+    const fallbackMs = this.pollIntervalMs >= 50 ? this.attachFallbackDelayMs : Math.min(40, this.attachFallbackDelayMs);
+    const settleMs = this.pollIntervalMs >= 50 ? this.attachSettleDelayMs : 0;
+
+    while (true) {
+      checkCancellation(signal);
+      const state = await this.evalValue<AttachReadyPayload>(tab, attachReadyScript, signal).catch(() => undefined);
+      checkCancellation(signal);
+      const hasNewChip = state
+        ? (typeof state.chipCount === "number"
+            ? state.chipCount > baselineChipCount
+            : Boolean(state.hasChip && baselineChipCount === 0))
+        : false;
+      if (hasNewChip && !state?.uploading) {
+        if (settleMs > 0) {
+          try {
+            await delay(settleMs, undefined, { signal });
+          } catch {
+            throw cancelled();
+          }
+        }
+        return;
+      }
+      const elapsed = Date.now() - startedAt;
+      if (elapsed >= this.attachReadyTimeoutMs) {
+        return;
+      }
+      if (!state?.uploading && elapsed >= fallbackMs) {
+        return;
+      }
       try {
-        await delay(1_500, undefined, { signal });
+        await delay(stepMs, undefined, { signal });
       } catch {
         throw cancelled();
       }

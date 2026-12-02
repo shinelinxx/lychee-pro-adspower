@@ -32,5 +32,6 @@ export interface LycheeBackend {
   conversations(signal?: AbortSignal): Promise<Conversation[]>;
   messages(conversationId: string, signal?: AbortSignal): Promise<LycheeMessage[]>;
   send(payload: SendPayload, signal?: AbortSignal): Promise<LycheeMessage>;
+  resetAccountStates?(): void;
   dispose?(): void | Promise<void>;
 }

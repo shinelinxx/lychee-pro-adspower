@@ -33,7 +33,9 @@ export type PoolStatus = z.infer<typeof poolStatusSchema>;
 
 export const poolStatusRpc = defineRpc({
   name: "pool.status",
-  input: z.object({}),
+  input: z.object({
+    resetStates: z.boolean().optional(),
+  }),
   output: poolStatusSchema,
 });
 

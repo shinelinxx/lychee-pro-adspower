@@ -63,12 +63,16 @@ export default function contribute(server: PluginServerContext) {
 
   const tools = createTools(() => settings.read(), getBackend);
 
-  server.handle(poolStatusRpc, async (): Promise<PoolStatus> => {
+  server.handle(poolStatusRpc, async (input): Promise<PoolStatus> => {
     const state = await settings.read();
     if (state.status !== "ready") {
       return { state: "error", error: { kind: "configuration", message: "Correct or reset the host configuration." } };
     }
-    return checkPool(getBackend(state.values), undefined, undefined, state.values.backendMode);
+    const backend = getBackend(state.values);
+    if (input?.resetStates) {
+      backend.resetAccountStates?.();
+    }
+    return checkPool(backend, undefined, undefined, state.values.backendMode);
   });
 
   server.handle(adspowerProfilesRpc, async (): Promise<AdsPowerProfilesResult> => {

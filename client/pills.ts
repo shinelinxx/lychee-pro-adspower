@@ -87,7 +87,7 @@ export function buildLycheePillMenuItems(
     {
       kind: "item",
       id: "image",
-      title: "Gemini 生图",
+      title: "Gemini 生图 / P图",
       behavior: {
         kind: "action",
         onPress: () => applyDirectiveToAgentComposer(client, agentId, "image"),

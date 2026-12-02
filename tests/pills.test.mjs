@@ -82,7 +82,7 @@ test("buildLycheePillMenuItems wires prompt directives, separator, 0-token accou
     [
       "ask:用 Gemini 问答",
       "search:Gemini 联网搜索",
-      "image:Gemini 生图",
+      "image:Gemini 生图 / P图",
       "review:请 Gemini 二审",
       "sep:sep-tools",
       "accounts:查看账号池状态",

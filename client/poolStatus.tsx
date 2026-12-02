@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Text, View } from "react-native";
 import {
   type PluginSurfaceProps,
@@ -13,8 +13,11 @@ import { poolStatusRpc, type PoolStatus } from "../shared/status.ts";
 import {
   buildPoolStatusQueryKey,
   derivePoolRefreshView,
+  hasResettableAccountStates,
   summarizeAccountCounts,
 } from "./poolStatusModel.ts";
+
+export { hasResettableAccountStates };
 
 const platformLabels: Record<string, string> = {
   gemini: "Gemini",
@@ -61,6 +64,29 @@ export function usePoolStatusQuery({
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     retry: false,
+  });
+}
+
+export function useResetAccountStates({
+  hostId,
+  settings,
+}: {
+  hostId: string;
+  settings: SettingsState<SettingsSchema>;
+}) {
+  const fetchPoolStatus = useRpc(poolStatusRpc);
+  const queryClient = useQueryClient();
+  const queryKey = buildPoolStatusQueryKey(hostId, settings);
+
+  return useMutation({
+    mutationFn: async () => {
+      const targetKey = queryKey;
+      const data = await fetchPoolStatus({ resetStates: true });
+      return { targetKey, data };
+    },
+    onSuccess({ targetKey, data }) {
+      queryClient.setQueryData(targetKey, data);
+    },
   });
 }
 
