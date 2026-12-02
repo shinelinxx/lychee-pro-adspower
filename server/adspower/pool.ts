@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Account, Conversation, LycheeBlock, LycheeMessage } from "../../shared/protocol.ts";
-import type { BackendHealth, LycheeBackend, SendPayload } from "../backend.ts";
+import type { BackendHealth, BackendPoolSnapshot, LycheeBackend, SendPayload } from "../backend.ts";
 import { LycheeError } from "../errors.ts";
 import { AdsPowerApi, parseProfileIds } from "./api.ts";
 import type { CdpSocketFactory } from "./cdp.ts";
@@ -92,8 +92,20 @@ export class AdsPowerBackend implements LycheeBackend {
     return { ok: result.ok, mode: "adspower-cdp", endpoints: ["adspower-cdp"] };
   }
 
+  async poolSnapshot(signal?: AbortSignal): Promise<BackendPoolSnapshot> {
+    const { health, active } = await this.api.healthAndActiveProfiles(signal);
+    return {
+      health: { ok: health.ok, mode: health.mode, endpoints: ["adspower-cdp"] },
+      accounts: this.buildAccountsFromActive(active),
+    };
+  }
+
   async accounts(signal?: AbortSignal): Promise<Account[]> {
     const active = await this.api.activeProfiles(signal);
+    return this.buildAccountsFromActive(active);
+  }
+
+  private buildAccountsFromActive(active: ReadonlyMap<string, unknown>): Account[] {
     const currentNow = this.now();
 
     return this.profileIds.map((profileId) => {

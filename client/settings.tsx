@@ -1,19 +1,22 @@
 import { useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
 import { useMutation } from "@tanstack/react-query";
 import { type PluginSurfaceProps, type SettingsState, useRpc, useSettings } from "@getpaseo/plugin/client";
 import {
   SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { parseAllowlistIds, platforms, type BackendMode } from "../shared/endpoint.ts";
-import type { Account } from "../shared/protocol.ts";
 import { lycheeSettings, type LycheeSettings, type SettingsSchema, settingsSchema } from "../shared/settings.ts";
 import {
   adspowerProfilesRpc,
-  poolStatusRpc,
   type AdsPowerProfilesResult,
-  type PoolStatus,
 } from "../shared/status.ts";
+import {
+  PoolAccountGroups,
+  PoolStatusOverview,
+  resolveSettingsPoolContext,
+  usePoolStatusQuery,
+} from "./poolStatus.tsx";
 
 const backendOptions: Array<{ value: BackendMode; label: string }> = [
   { value: "adspower-cdp", label: "内置 AdsPower CDP（Gemini）" },
@@ -25,13 +28,6 @@ const labels: Record<string, string> = {
 };
 
 const groupOptions = ([...platforms, "auto"] as const).map((value) => ({ value, label: labels[value] }));
-
-const statusLabels: Record<Account["status"], string> = {
-  ready: "可用", busy: "忙碌", cooldown: "冷却中", needs_login: "需要登录", loading: "加载中",
-  sleeping: "休眠", error: "异常", disabled: "已禁用",
-};
-
-const tierLabels: Record<string, string> = { hot: "前台", warm: "常驻", cold: "冷启动" };
 
 type ReadySettings = Extract<SettingsState<SettingsSchema>, { status: "ready" }>;
 type Draft = Omit<LycheeSettings, "defaultTimeoutSec"> & { defaultTimeoutSec: string };
@@ -47,10 +43,10 @@ export function LycheeSettingsScreen({ theme, layout, host }: PluginSurfaceProps
         <>
           <Preferences key={host.id} settings={settings} gap={gap} />
           <PoolPanel
-            key={`${host.id}:${settings.values.backendMode}:${settings.values.adspowerBaseUrl}:${settings.values.adspowerProfileIds}:${settings.values.baseUrl}`}
+            hostId={host.id}
+            settings={settings}
             theme={theme}
-            backendMode={settings.values.backendMode}
-            hasAllowlist={parseAllowlistIds(settings.values.adspowerProfileIds).length > 0}
+            gap={gap}
           />
         </>
       ) : (
@@ -298,12 +294,21 @@ function ProfileDiscoveryList({
 }
 
 function PoolPanel({
+  hostId,
+  settings,
   theme,
-  backendMode,
-  hasAllowlist,
-}: Pick<PluginSurfaceProps, "theme"> & { backendMode: BackendMode; hasAllowlist: boolean }) {
-  const refresh = useRpc(poolStatusRpc);
-  const status = useMutation({ mutationFn: () => refresh({}) });
+  gap,
+}: Pick<PluginSurfaceProps, "theme"> & {
+  hostId: string;
+  settings: ReadySettings;
+  gap: number;
+}) {
+  const { backendMode, hasAllowlist } = resolveSettingsPoolContext(settings);
+  const statusQuery = usePoolStatusQuery({
+    hostId,
+    settings,
+    autoFetch: false,
+  });
 
   return (
     <SettingsSection title="连接与账号池">
@@ -311,99 +316,29 @@ function PoolPanel({
         <SettingsAction
           label="测试连接 & 刷新账号池"
           hint={backendMode === "adspower-cdp" ? "使用已保存的 AdsPower 配置与白名单。" : "使用已保存的 LycheePro 主机地址。"}
-          actionLabel={status.isPending ? "刷新中…" : "刷新"}
-          disabled={status.isPending}
-          onPress={() => status.mutate()}
+          actionLabel={statusQuery.isFetching ? "刷新中…" : "刷新"}
+          disabled={statusQuery.isFetching}
+          onPress={() => void statusQuery.refetch()}
         />
-        {status.isPending && <SettingsRow label={backendMode === "adspower-cdp" ? "正在连接 AdsPower…" : "正在连接 LycheePro…"} />}
-        {status.isError && <SettingsRow label="无法向 Paseo daemon 获取状态。" />}
-        {status.isSuccess && (
-          <PoolResult data={status.data} theme={theme} backendMode={backendMode} hasAllowlist={hasAllowlist} />
+        <PoolStatusOverview
+          data={statusQuery.data}
+          isPending={statusQuery.isPending}
+          isFetching={statusQuery.isFetching}
+          isError={statusQuery.isError}
+          dataUpdatedAt={statusQuery.dataUpdatedAt}
+          theme={theme}
+          fallbackMode={backendMode}
+          hasAllowlist={hasAllowlist}
+        />
+        {statusQuery.data?.state === "online" && (
+          <PoolAccountGroups
+            accounts={statusQuery.data.accounts}
+            theme={theme}
+            gap={gap}
+            wrapInCards={false}
+          />
         )}
       </SettingsCard>
     </SettingsSection>
-  );
-}
-
-function PoolResult({
-  data,
-  theme,
-  backendMode,
-  hasAllowlist,
-}: {
-  data: PoolStatus;
-  theme: PluginSurfaceProps["theme"];
-  backendMode: BackendMode;
-  hasAllowlist: boolean;
-}) {
-  const colors = theme.colors;
-  const effectiveMode = data.mode ?? backendMode;
-  const isAdsPower = effectiveMode === "adspower-cdp";
-
-  if (data.state === "offline") {
-    return (
-      <SettingsRow
-        label={isAdsPower ? "AdsPower 离线" : "LycheePro 离线"}
-        hint={isAdsPower
-          ? "请启动同一主机上的 AdsPower，并确认 Local API 端口可用。"
-          : "请启动同一主机上的荔枝Pro，并检查开发控制端口。"}
-      />
-    );
-  }
-  if (data.state === "error") {
-    return (
-      <SettingsRow
-        label={data.health?.ok ? "服务在线，账号请求失败" : "连接请求出错"}
-        hint={data.error.message}
-      />
-    );
-  }
-
-  const byPlatform = new Map<string, Account[]>();
-  for (const account of data.accounts) {
-    const group = byPlatform.get(account.platform) ?? [];
-    group.push(account);
-    byPlatform.set(account.platform, group);
-  }
-  const order = new Set([...platforms, ...byPlatform.keys()]);
-
-  const emptyHint = isAdsPower && !hasAllowlist
-    ? "AdsPower 在线，但尚未配置白名单 Profile。请在上方添加白名单 Profile ID 并保存。"
-    : isAdsPower
-      ? "白名单内暂无可用账号。"
-      : "账号池为空。请在荔枝Pro 中添加并登录账号。";
-
-  return (
-    <>
-      <SettingsRow
-        label={isAdsPower ? "AdsPower 在线（内置 CDP）" : "LycheePro 在线（外部 17322）"}
-        hint={data.accounts.length ? `${data.accounts.length} 个账号` : emptyHint}
-      />
-      {[...order].map((platform) => {
-        const accounts = byPlatform.get(platform);
-        if (!accounts?.length) return null;
-        return (
-          <SettingsSection key={platform} title={labels[platform] ?? platform}>
-            {accounts.map((account) => {
-              const status = account.enabled ? account.status : "disabled";
-              const level = status === "ready" ? colors.statusSuccess
-                : status === "error" ? colors.statusDanger
-                  : status === "cooldown" || status === "needs_login" ? colors.statusWarning : colors.foregroundMuted;
-              const until = status === "cooldown" && account.cooldownUntil != null
-                ? new Date(account.cooldownUntil) : undefined;
-              const details = [
-                account.tier && (tierLabels[account.tier] ?? account.tier),
-                until && Number.isFinite(until.getTime()) && `预计 ${until.toLocaleString()} 恢复`,
-              ].filter(Boolean).join(" · ");
-              return (
-                <SettingsRow key={account.id} label={account.label || account.id} hint={details || undefined}>
-                  <Text style={{ color: level, flexShrink: 1 }}>{statusLabels[status]}</Text>
-                </SettingsRow>
-              );
-            })}
-          </SettingsSection>
-        );
-      })}
-    </>
   );
 }

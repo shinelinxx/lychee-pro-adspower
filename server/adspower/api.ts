@@ -105,6 +105,25 @@ export class AdsPowerApi {
   }
 
   /**
+   * Single-request health + active allowlist probe (`/api/v1/browser/local-active`).
+   * Always performs exactly one Local API request (even when the allowlist is empty)
+   * so offline/error detection matches `health()` without paying a second throttle slot.
+   */
+  async healthAndActiveProfiles(signal?: AbortSignal): Promise<{
+    health: { ok: true; mode: "adspower-cdp" };
+    active: ReadonlyMap<string, AdsPowerDebugger>;
+  }> {
+    const list = await this.readActiveList(signal);
+    const active = this.profileIds.size > 0
+      ? this.extractActiveProfiles(list, this.profileIds)
+      : new Map<string, AdsPowerDebugger>();
+    return {
+      health: { ok: true, mode: "adspower-cdp" },
+      active,
+    };
+  }
+
+  /**
    * Read-only discovery of local AdsPower profiles for allowlist selection.
    * Never launches browsers and projects strictly { user_id, name, group_name }.
    */
@@ -142,6 +161,10 @@ export class AdsPowerApi {
       return new Map<string, AdsPowerDebugger>();
     }
     const list = await this.readActiveList(signal);
+    return this.extractActiveProfiles(list, ids);
+  }
+
+  private extractActiveProfiles(list: readonly unknown[], ids: ReadonlySet<string>) {
     const profiles = new Map<string, AdsPowerDebugger>();
     for (const entry of list) {
       const identity = identitySchema.safeParse(entry);

@@ -20,9 +20,15 @@ export interface BackendHealth {
   mode: "lychee-http" | "adspower-cdp";
 }
 
+export interface BackendPoolSnapshot {
+  health: BackendHealth;
+  accounts: Account[];
+}
+
 export interface LycheeBackend {
   health(signal?: AbortSignal): Promise<BackendHealth>;
   accounts(signal?: AbortSignal): Promise<Account[]>;
+  poolSnapshot?(signal?: AbortSignal): Promise<BackendPoolSnapshot>;
   conversations(signal?: AbortSignal): Promise<Conversation[]>;
   messages(conversationId: string, signal?: AbortSignal): Promise<LycheeMessage[]>;
   send(payload: SendPayload, signal?: AbortSignal): Promise<LycheeMessage>;

@@ -17,9 +17,9 @@ Paseo 0.18.1 或更新版本的 daemon 须与 AdsPower 或荔枝Pro 运行在同
 
 ## 快捷显式入口
 
-- **输入框正上方 `Gemini` 胶囊菜单**：在桌面端与手机端的活跃前台会话输入框上方直接显示紧凑 `Gemini` 胶囊，点开原生菜单可快速写入问答、联网搜索、生图或二审前缀，或查看账号池状态与打开设置页。
-- **`/gemini` 斜杠命令**：在 Agent 输入框中支持 `/gemini <问题>`、`/gemini search <问题>`、`/gemini image <描述>`、`/gemini review [说明]`、`/gemini accounts` 与 `/gemini settings`；不带正文时自动预填对应显式调用前缀并聚焦输入框。
-- **Command Center 入口**：在全局命令面板中搜索「LycheePro（AdsPower版）：设置与账号池」即可直达设置与账号池页面。
+- **输入框正上方 `Gemini` 胶囊菜单**：在桌面端与手机端的活跃前台会话输入框上方直接显示紧凑 `Gemini` 胶囊，点开原生菜单可快速写入问答、联网搜索、生图或二审前缀，或 0-Token 打开账号池状态页与设置页。
+- **`/gemini` 斜杠命令**：在 Agent 输入框中支持 `/gemini <问题>`、`/gemini search <问题>`、`/gemini image <描述>`、`/gemini review [说明]`、`/gemini accounts`（0-Token 打开实时账号池状态页）与 `/gemini settings`；不带正文时自动预填对应显式调用前缀并聚焦输入框。
+- **Command Center 入口**：在全局命令面板中搜索「LycheePro（AdsPower版）：查看账号池状态（0 Token）」或「LycheePro（AdsPower版）：设置与账号池」即可直达对应页面。
 
 ## 使用工具
 

@@ -16,9 +16,6 @@ const DIRECTIVE_PREFIXES: Record<GeminiPromptMode, string> = {
 const REVIEW_DEFAULT_PROMPT =
   "请调用 lychee_ask（Gemini）对当前上下文的内容或方案进行二审，指出潜在问题与改进建议。";
 
-const ACCOUNTS_PROMPT =
-  "请调用 lychee_accounts 查看当前 LycheePro（AdsPower版）账号池连接与可用状态。";
-
 const KNOWN_PREFIXES: readonly string[] = [
   REVIEW_DEFAULT_PROMPT,
   DIRECTIVE_PREFIXES.review,
@@ -60,10 +57,7 @@ export function parseGeminiSlashArgs(rawArgs: string): GeminiSlashIntent {
   return { kind: "send", mode: "ask", body: trimmed };
 }
 
-export function buildExplicitPrompt(mode: GeminiPromptMode | "accounts", body = ""): string {
-  if (mode === "accounts") {
-    return ACCOUNTS_PROMPT;
-  }
+export function buildExplicitPrompt(mode: GeminiPromptMode, body = ""): string {
   const cleanBody = body.trim();
   if (mode === "review" && !cleanBody) {
     return REVIEW_DEFAULT_PROMPT;

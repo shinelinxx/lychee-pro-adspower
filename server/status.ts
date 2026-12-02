@@ -23,13 +23,24 @@ export async function checkPool(
   let health;
   let mode = fallbackMode;
   try {
-    const reply = await client.health(signal);
-    mode = reply.mode;
-    health = { ok: reply.ok, endpoints: reply.endpoints ?? [] };
-    if (!health.ok) {
-      throw new LycheeError("protocol", "LycheePro responded but did not report a healthy local service.");
+    let accounts: Account[];
+    if (client.poolSnapshot) {
+      const snapshot = await client.poolSnapshot(signal);
+      mode = snapshot.health.mode;
+      health = { ok: snapshot.health.ok, endpoints: snapshot.health.endpoints ?? [] };
+      if (!health.ok) {
+        throw new LycheeError("protocol", "LycheePro responded but did not report a healthy local service.");
+      }
+      accounts = snapshot.accounts;
+    } else {
+      const reply = await client.health(signal);
+      mode = reply.mode;
+      health = { ok: reply.ok, endpoints: reply.endpoints ?? [] };
+      if (!health.ok) {
+        throw new LycheeError("protocol", "LycheePro responded but did not report a healthy local service.");
+      }
+      accounts = await client.accounts(signal);
     }
-    const accounts = await client.accounts(signal);
     return {
       state: "online",
       ...(mode && { mode }),

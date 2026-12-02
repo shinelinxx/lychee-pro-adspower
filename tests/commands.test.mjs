@@ -59,7 +59,6 @@ test("buildExplicitPrompt produces clear tool directives for all modes", () => {
   assert.match(buildExplicitPrompt("image", "极简徽章"), /lychee_ask.*image: true.*极简徽章/);
   assert.match(buildExplicitPrompt("review"), /lychee_ask.*二审/);
   assert.match(buildExplicitPrompt("review", "审查报错处理"), /lychee_ask.*二审.*审查报错处理/);
-  assert.match(buildExplicitPrompt("accounts"), /lychee_accounts/);
 });
 
 test("applyComposerDirective preserves draft text and deduplicates switched prefixes", () => {

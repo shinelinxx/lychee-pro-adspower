@@ -6,7 +6,6 @@ import type {
 } from "@getpaseo/plugin/client";
 import {
   applyComposerDirective,
-  buildExplicitPrompt,
   type GeminiPromptMode,
 } from "../shared/commands.ts";
 
@@ -24,12 +23,8 @@ export interface PillAgentLike {
 
 export interface PillClientActions {
   composers: PluginClientContext["composers"];
+  openScreen: PluginClientContext["openScreen"];
   openSettings: PluginClientContext["openSettings"];
-  paseo: {
-    agents: {
-      ref: PluginClientContext["paseo"]["agents"]["ref"];
-    };
-  };
 }
 
 export interface PillClientContext extends PillClientActions {
@@ -37,7 +32,6 @@ export interface PillClientContext extends PillClientActions {
   paseo: {
     agents: {
       list: PluginClientContext["paseo"]["agents"]["list"];
-      ref: PluginClientContext["paseo"]["agents"]["ref"];
     };
   };
 }
@@ -115,7 +109,9 @@ export function buildLycheePillMenuItems(
       title: "查看账号池状态",
       behavior: {
         kind: "action",
-        onPress: () => client.paseo.agents.ref(agentId).send(buildExplicitPrompt("accounts")),
+        onPress: () => {
+          client.openScreen({ screenId: "accounts" });
+        },
       },
     },
     {

@@ -9,7 +9,7 @@ import {
   LYCHEE_PILL_TITLE,
   registerLycheeComposerPills,
 } from "../client/pills.ts";
-import { applyComposerDirective, buildExplicitPrompt } from "../shared/commands.ts";
+import { applyComposerDirective } from "../shared/commands.ts";
 
 function flushMicrotasks() {
   return new Promise((resolve) => setImmediate(resolve));
@@ -33,10 +33,11 @@ test("isEligiblePillAgent filters foreground active agents with a valid workspac
   assert.equal(isEligiblePillAgent({ id: "a6", workspaceId: "   " }), false);
 });
 
-test("buildLycheePillMenuItems wires prompt directives, separator, accounts send, and settings", async () => {
+test("buildLycheePillMenuItems wires prompt directives, separator, 0-token accounts screen, and settings", async () => {
   let prompt = "已有草稿";
   const focusCalls = [];
   const sentMessages = [];
+  const openedScreens = [];
   const openedSettings = [];
 
   const mockClient = {
@@ -55,6 +56,9 @@ test("buildLycheePillMenuItems wires prompt directives, separator, accounts send
           },
         },
       ];
+    },
+    openScreen(input) {
+      openedScreens.push(input);
     },
     openSettings(screenId) {
       openedSettings.push(screenId);
@@ -103,11 +107,10 @@ test("buildLycheePillMenuItems wires prompt directives, separator, accounts send
   await byId.get("review").behavior.onPress();
   assert.equal(prompt, applyComposerDirective("已有草稿", "review"));
 
-  // Trigger accounts & settings
+  // Trigger accounts (0-Token openScreen, must NOT send an Agent message) & settings
   await byId.get("accounts").behavior.onPress();
-  assert.deepEqual(sentMessages, [
-    { agentId: "agent-1", text: buildExplicitPrompt("accounts") },
-  ]);
+  assert.deepEqual(openedScreens, [{ screenId: "accounts" }]);
+  assert.deepEqual(sentMessages, []);
 
   await byId.get("settings").behavior.onPress();
   assert.deepEqual(openedSettings, ["connection"]);
@@ -143,6 +146,7 @@ test("registerLycheeComposerPills subscribes, short-circuits streaming updates, 
     composers() {
       return [];
     },
+    openScreen() {},
     openSettings() {},
     paseo: {
       agents: {
@@ -256,6 +260,7 @@ test("registerLycheeComposerPills releases late-resolving subscription without a
     composers() {
       return [];
     },
+    openScreen() {},
     openSettings() {},
     paseo: {
       agents: {

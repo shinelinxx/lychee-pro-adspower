@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Paseo Plugin](https://img.shields.io/badge/Paseo-%3E%3D0.18.1-emerald.svg)](https://getpaseo.com)
-[![Version](https://img.shields.io/badge/version-0.2.4-informational.svg)](https://github.com/shinelinxx/lychee-pro-adspower/releases/tag/v0.2.4)
+[![Version](https://img.shields.io/badge/version-0.2.5-informational.svg)](https://github.com/shinelinxx/lychee-pro-adspower/releases/tag/v0.2.5)
 
 面向 [Paseo](https://getpaseo.com)（`>= 0.18.1`）的网页 AI 多账号池插件（插件 ID：`lychee-pro`），支持 **内置 AdsPower CDP（Gemini，默认）** 与 **外部 LycheePro 控制端口（17322）** 双后端共存。通过统一工具接口（`lychee_ask`、`lychee_accounts`、`lychee_history`）与桌面端/手机端显式快捷入口，为 Paseo 前台 Agent 注入网页 AI 问答、多轮续聊、深度思考（Deep Think）、深度研究（Deep Research）、原生生图与附件上传能力。
 
@@ -75,16 +75,16 @@ paseo plugin ls
 除 Agent 在合适时机自主调用工具外，插件提供零侧栏占用的多端显式入口：
 
 - **输入框正上方 `✨ Gemini` 胶囊菜单**（桌面端 & 手机端均直显）：
-  - 在每个活跃前台会话的输入框正上方显示紧凑 `Gemini` 胶囊，点击弹出原生菜单，支持一键预填「用 Gemini 问答 / Gemini 联网搜索 / Gemini 生图 / 请 Gemini 二审」前缀并聚焦输入框，或直接「查看账号池状态」「打开 LycheePro 设置」。
+  - 在每个活跃前台会话的输入框正上方显示紧凑 `Gemini` 胶囊，点击弹出原生菜单，支持一键预填「用 Gemini 问答 / Gemini 联网搜索 / Gemini 生图 / 请 Gemini 二审」前缀并聚焦输入框，或直接打开 **0-Token 账号池状态页**与插件设置页。
 - **`/gemini` 斜杠命令**（Agent 对话输入框）：
   - `/gemini <问题>`：显式调用 `lychee_ask` 问答。
   - `/gemini search <问题>`：显式调用 `lychee_ask`（`search: true`）联网搜索 / Deep Research。
   - `/gemini image <描述>`：显式调用 `lychee_ask`（`image: true`）生图。
   - `/gemini review [说明]`：请 Gemini 对当前方案或代码进行二审。
-  - `/gemini accounts`：调用 `lychee_accounts` 查看账号池状态。
+  - `/gemini accounts`：直接打开 **0-Token 账号池状态页**（通过本机插件 RPC 实时查询，不发 Agent 消息、不消耗 LLM Token；同时保留 `lychee_accounts` MCP 工具供 Agent 自主调用）。
   - `/gemini settings`：直接打开插件设置与账号池页。
   - 仅输入 `/gemini`、`/gemini search` 或 `/gemini image`（不带正文）时，自动向输入框填入对应前缀并聚焦末尾。
-- **Command Center 快捷入口**：按 `Cmd+K` / `Ctrl+K` 搜索 `LycheePro（AdsPower版）：设置与账号池`（关键词 `lychee`、`gemini`、`adspower`、`settings`、`accounts`）直达设置页。
+- **Command Center 快捷入口**：按 `Cmd+K` / `Ctrl+K` 搜索 `LycheePro（AdsPower版）：查看账号池状态（0 Token）` 或 `LycheePro（AdsPower版）：设置与账号池`（关键词 `lychee`、`gemini`、`adspower`、`accounts`、`pool`、`status`、`settings`）直达对应页面。
 
 ---
 
