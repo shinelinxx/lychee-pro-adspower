@@ -96,6 +96,7 @@ interface PageProbePayload {
   title: string;
   bodyText: string;
   hasComposer: boolean;
+  hasToolsTrigger?: boolean;
   hasSignInLink: boolean;
   captchaDom: string;
 }
@@ -191,6 +192,7 @@ const observerInstallScript = `(() => {
 
 const pageProbeScript = `(() => {
   const composer = document.querySelector('rich-textarea [contenteditable="true"], div[contenteditable="true"][role="textbox"], textarea[aria-label*="Gemini" i], textarea');
+  const toolsTrigger = document.querySelector('button[aria-label*="Upload & tools" i], button[aria-label*="上传和工具" i], button[aria-label*="上傳和工具" i], button.toolbox-drawer-button, input-area-v2 gem-icon-button.menu-button button');
   const signIn = document.querySelector('a[href*="accounts.google.com"], button[aria-label*="Sign in" i], a[aria-label*="Sign in" i]');
   const captchaEl = document.querySelector('iframe[src*="turnstile"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="arkoselabs"], .cf-turnstile, .g-recaptcha');
   return {
@@ -198,6 +200,7 @@ const pageProbeScript = `(() => {
     title: document.title || "",
     bodyText: (document.body?.innerText || "").slice(0, 2000),
     hasComposer: Boolean(composer),
+    hasToolsTrigger: Boolean(toolsTrigger),
     hasSignInLink: Boolean(signIn),
     captchaDom: captchaEl ? (captchaEl.outerHTML || "captcha-element").slice(0, 300) : "",
   };
@@ -275,8 +278,8 @@ const dismissWelcomeScript = `(() => {
 
 export function buildToggleScript(mode: "deepThink" | "search" | "image"): string {
   const patterns: Record<"deepThink" | "search" | "image", string[]> = {
-    deepThink: ["deep think", "深度思考", "thinking level", "思考级别", "thinking"],
-    search: ["deep research", "深度研究", "search google", "在 google 上搜索", "web search", "联网搜索", "research"],
+    deepThink: ["deep think", "深度思考", "thinking level", "思考级别", "思考級別", "thinking"],
+    search: ["deep research", "深度研究", "search google", "在 google 上搜索", "在 google 上搜尋", "web search", "联网搜索", "聯網搜尋", "research"],
     image: [
       "create image",
       "create images",
@@ -289,14 +292,48 @@ export function buildToggleScript(mode: "deepThink" | "search" | "image"): strin
       "生成图像",
       "制作图像",
       "创建图像",
+      "製作圖片",
+      "建立圖片",
+      "生成圖片",
+      "圖片生成",
       "imagen",
     ],
   };
+  const overlayOnlyPatterns: Record<"deepThink" | "search" | "image", string[]> = {
+    deepThink: [],
+    search: [],
+    image: ["nano banana"],
+  };
   const keywords = JSON.stringify(patterns[mode]);
+  const overlayKeywords = JSON.stringify(overlayOnlyPatterns[mode]);
   const isDeepThink = mode === "deepThink";
+  const isImage = mode === "image";
   return `(async () => {
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const keywords = ${keywords};
+    const overlayKeywords = ${overlayKeywords};
+    const isImageMode = ${isImage};
+    const isOnImageRoute = () => typeof location !== 'undefined' && /^\\/image(?:\\/|$)/i.test(location.pathname || '');
+    const isDeselectButton = (el) => {
+      const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).trim();
+      return /deselect|取消选择|取消選取/i.test(label)
+        || Boolean(el.classList && el.classList.contains('toolbox-drawer-item-deselect-button'));
+    };
+    const hasImageDeselectChip = () => {
+      if (document.querySelector(
+        'input-area-v2 button[aria-label*="Deselect Image" i], input-area-v2 button[aria-label*="Deselect Create image" i]'
+      )) {
+        return true;
+      }
+      const chips = Array.from(document.querySelectorAll('input-area-v2 button, input-area-v2 [role="button"]'));
+      return chips.some((el) => {
+        const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).trim();
+        return /deselect.*?(?:image|create\\s*image|imagen|nano\\s*banana)|(?:取消选择|取消選取).*?(?:图片|圖片|图像|圖像)/i.test(label);
+      });
+    };
+    if (isImageMode && (isOnImageRoute() || hasImageDeselectChip())) {
+      return { found: true, active: true };
+    }
     const isActive = (el) =>
       el.getAttribute('aria-pressed') === 'true'
       || el.getAttribute('aria-checked') === 'true'
@@ -304,21 +341,54 @@ export function buildToggleScript(mode: "deepThink" | "search" | "image"): strin
       || el.classList.contains('selected')
       || el.classList.contains('active');
     const inSidebar = (el) => Boolean(el.closest && el.closest('bard-sidenav, side-navigation-content, [data-test-id="side-nav"]'));
-    const findMatch = (root) => {
+    const inConversation = (el) => Boolean(el.closest && el.closest('model-response, message-content, [data-test-id="model-response"], response-container, user-query'));
+    const inOverlayOrInput = (el) => Boolean(el.closest && el.closest('.cdk-overlay-container, input-area-v2'));
+    const findMatch = (root, allowOverlayKeywords = false) => {
       const candidates = Array.from(root.querySelectorAll('button, [role="button"], [role="switch"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="menuitem"], [role="option"], gem-menu-item'));
       return candidates.find((el) => {
-        if (inSidebar(el)) return false;
+        if (inSidebar(el) || inConversation(el) || isDeselectButton(el)) return false;
         const text = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-test-id') || '') + ' ' + (el.innerText || '')).toLowerCase();
-        return keywords.some((kw) => text.includes(kw));
+        if (keywords.some((kw) => text.includes(kw))) return true;
+        if (allowOverlayKeywords && overlayKeywords.length > 0 && (root !== document || inOverlayOrInput(el))) {
+          return overlayKeywords.some((kw) => text.includes(kw));
+        }
+        return false;
       });
     };
     const waitForMatch = async (getRoot, maxAttempts = 4, stepMs = 200) => {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const found = findMatch(getRoot());
+        const found = findMatch(getRoot(), true);
         if (found) return found;
         if (attempt + 1 < maxAttempts) await wait(stepMs);
       }
       return undefined;
+    };
+    const findTriggers = () => {
+      if (${isDeepThink}) {
+        return Array.from(document.querySelectorAll('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode picker" i], button[aria-label*="模式选择器" i], button[aria-label*="模式選擇器" i], button.input-area-switch'))
+          .filter((b) => !inSidebar(b));
+      }
+      const matched = new Set();
+      for (const b of Array.from(document.querySelectorAll('button'))) {
+        if (inSidebar(b)) continue;
+        const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-test-id') || '') + ' ' + (b.innerText || '')).trim();
+        if (/upload\\s*&\\s*tools|上传和工具|上傳和工具|toolbox|open\\s*tools|打开工具|開啟工具|工具箱|^tools$|^工具$/i.test(label)
+          || b.classList.contains('toolbox-drawer-button')) {
+          matched.add(b);
+        }
+      }
+      for (const b of Array.from(document.querySelectorAll('input-area-v2 gem-icon-button.menu-button button, input-area-v2 gem-icon-button.gem-menu-button button'))) {
+        if (!inSidebar(b)) matched.add(b);
+      }
+      return Array.from(matched);
+    };
+    const waitForTriggers = async (maxAttempts = 8, stepMs = 300) => {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const list = findTriggers();
+        if (list.length > 0) return list;
+        if (attempt + 1 < maxAttempts) await wait(stepMs);
+      }
+      return [];
     };
     const closeBackdrop = () => {
       const bd = document.querySelector('.cdk-overlay-backdrop');
@@ -328,14 +398,7 @@ export function buildToggleScript(mode: "deepThink" | "search" | "image"): strin
     let match = findMatch(document);
     let openedMenu = false;
     if (!match) {
-      const triggers = ${isDeepThink}
-        ? [document.querySelector('[data-test-id="bard-mode-menu-button"], button[aria-label*="mode picker" i], button[aria-label*="模式选择器" i]')].filter(Boolean)
-        : Array.from(document.querySelectorAll('button')).filter((b) => {
-            if (inSidebar(b)) return false;
-            const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-test-id') || '') + ' ' + (b.innerText || '')).trim();
-            return /upload\\s*&\\s*tools|上传和工具|toolbox|open\\s*tools|打开工具|工具箱|^tools$|^工具$/i.test(label)
-              || b.classList.contains('toolbox-drawer-button');
-          });
+      const triggers = await waitForTriggers(8, 300);
       for (const trigger of triggers) {
         if (!trigger || typeof trigger.click !== 'function') continue;
         trigger.click();
@@ -343,6 +406,16 @@ export function buildToggleScript(mode: "deepThink" | "search" | "image"): strin
         await wait(250);
         const getSearchRoot = () => (${isDeepThink} ? document : (document.querySelector('.cdk-overlay-container') || document));
         match = await waitForMatch(getSearchRoot, 4, 200);
+        if (!match) {
+          const overlay = document.querySelector('.cdk-overlay-container');
+          const overlayHasItems = Boolean(overlay && overlay.querySelector('gem-menu-item, [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], button'));
+          if (!overlayHasItems) {
+            await wait(300);
+            trigger.click();
+            await wait(250);
+            match = await waitForMatch(getSearchRoot, 4, 200);
+          }
+        }
         if (!match && !${isDeepThink}) {
           const searchRoot = getSearchRoot();
           const more = Array.from(searchRoot.querySelectorAll('gem-menu-item, [role="menuitem"], button')).find((el) => /more tools|更多工具/i.test(el.innerText || ''));
@@ -372,11 +445,12 @@ export function buildToggleScript(mode: "deepThink" | "search" | "image"): strin
     const stillInDom = document.contains(match);
     const activeNow = stillInDom ? isActive(match) : true;
     const role = (match.getAttribute('role') || '').toLowerCase();
-    const chipActive = Boolean(document.querySelector('input-area-v2 .toolbox-drawer-item-deselect-button, input-area-v2 [aria-label*="Deselect" i], input-area-v2 [aria-label*="取消选择" i], input-area-v2 .selected-tool-chip, input-area-v2 button[aria-pressed="true"]'));
-    if (openedMenu) closeBackdrop();
+    const chipActive = Boolean(document.querySelector('input-area-v2 .toolbox-drawer-item-deselect-button, input-area-v2 [aria-label*="Deselect" i], input-area-v2 [aria-label*="取消选择" i], input-area-v2 [aria-label*="取消選取" i], input-area-v2 .selected-tool-chip, input-area-v2 button[aria-pressed="true"]'));
+    const routeActive = isImageMode && isOnImageRoute();
+    if (openedMenu && !routeActive) closeBackdrop();
     return {
       found: true,
-      active: activeNow || chipActive || (openedMenu && (role === 'menuitemcheckbox' || role === 'menuitemradio' || role === 'menuitem' || role === 'option')),
+      active: activeNow || chipActive || routeActive || (openedMenu && (role === 'menuitemcheckbox' || role === 'menuitemradio' || role === 'menuitem' || role === 'option')),
     };
   })()`;
 }
@@ -813,16 +887,20 @@ export class CdpGeminiEngine implements GeminiEngine {
           settled = 0;
         }
 
-        const turnFinished = Boolean(parsedNet?.complete && hasContent)
-          || (notStreaming && (settled >= this.settlePolls || (streamDone && hasContent)));
+        const turnFinished = notStreaming && (
+          Boolean(parsedNet?.complete && hasContent)
+          || settled >= this.settlePolls
+          || (streamDone && hasContent)
+        );
 
+        if (!notStreaming) {
+          imageWaitStartedAt = undefined;
+        }
         if (turnFinished) {
           if (!expectsImage || hasImages) {
             break;
           }
-          if (!notStreaming) {
-            imageWaitStartedAt = undefined;
-          } else if (imageWaitStartedAt === undefined) {
+          if (imageWaitStartedAt === undefined) {
             imageWaitStartedAt = Date.now();
           } else if (Date.now() - imageWaitStartedAt >= this.imageSettleTimeoutMs) {
             break;
@@ -856,17 +934,24 @@ export class CdpGeminiEngine implements GeminiEngine {
       const finalText = stripImagePlaceholders(rawFinalText);
 
       // 8. Cache generated images into ~/.paseo/plugin-data/lychee-pro/assets/
-      const imageCandidates = new Map<string, string | undefined>();
+      // Prefer rendered DOM images (e.g. blob:) first; only fetch network URLs when DOM didn't cover all images.
       const finalDomImages = latestPoll && latestPoll.responseCount > baselineCount ? latestPoll.domImages : [];
-      for (const img of finalDomImages) imageCandidates.set(img.url, img.alt);
-      for (const img of parsed.images) {
-        if (!imageCandidates.has(img.url)) imageCandidates.set(img.url, img.alt);
-      }
-
+      const seenImgUrls = new Set<string>();
       const savedImages: Array<StoredAsset & { alt?: string }> = [];
-      for (const [imgUrl, alt] of imageCandidates) {
-        const asset = await this.cacheImage(tab, imgUrl, store, turnSignal);
-        if (asset) savedImages.push({ ...asset, ...(alt && { alt }) });
+      for (const img of finalDomImages) {
+        if (seenImgUrls.has(img.url)) continue;
+        seenImgUrls.add(img.url);
+        const asset = await this.cacheImage(tab, img.url, store, turnSignal);
+        if (asset) savedImages.push({ ...asset, ...(img.alt && { alt: img.alt }) });
+      }
+      const expectedNetImages = parsed.images.length;
+      if (savedImages.length < Math.max(1, expectedNetImages)) {
+        for (const img of parsed.images) {
+          if (seenImgUrls.has(img.url)) continue;
+          seenImgUrls.add(img.url);
+          const asset = await this.cacheImage(tab, img.url, store, turnSignal);
+          if (asset) savedImages.push({ ...asset, ...(img.alt && { alt: img.alt }) });
+        }
       }
 
       // 8b. If an image was expected (e.g. network yielded a CORS-blocked URL before DOM rendered blob: <img>),
@@ -986,9 +1071,20 @@ export class CdpGeminiEngine implements GeminiEngine {
               : /^https:\/\/gemini\.google\.com\/app\/?(\?.*)?$/.test(probe.url))
           : false;
         if (probe && ((onTargetUrl && probe.hasComposer) || probe.hasSignInLink || Boolean(probe.captchaDom))) {
-          if (probe.hasComposer && this.pollIntervalMs >= 50) {
+          if (onTargetUrl && probe.hasComposer && !probe.hasSignInLink && !probe.captchaDom && this.pollIntervalMs >= 50) {
+            if (!probe.hasToolsTrigger) {
+              for (let hydrateStep = 0; hydrateStep < 6; hydrateStep++) {
+                try {
+                  await delay(300, undefined, { signal });
+                } catch {
+                  throw cancelled();
+                }
+                const readyProbe = await this.evalValue<PageProbePayload>(tab, pageProbeScript, signal).catch(() => undefined);
+                if (readyProbe?.hasToolsTrigger || readyProbe?.hasSignInLink || Boolean(readyProbe?.captchaDom)) break;
+              }
+            }
             try {
-              await delay(600, undefined, { signal });
+              await delay(300, undefined, { signal });
             } catch {
               throw cancelled();
             }

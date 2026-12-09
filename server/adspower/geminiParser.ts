@@ -86,6 +86,9 @@ const domToolbarLines = new Set([
   "踩",
   "朗读",
   "更多",
+  "gemini said",
+  "gemini 说",
+  "gemini 說",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -497,24 +500,44 @@ function isIgnoredImageUrl(url: string): boolean {
 }
 
 const imageGenPlaceholderMdRegex = /!\[[^\]]*\]\(\s*https?:\/\/googleusercontent\.com\/image_generation_content\/[^\s)]+\s*\)/gi;
+const imageGenPlaceholderXmlRegex = /<Image\b[^>]*\bsrc=["'](?:https?:\/\/googleusercontent\.com\/)?image_generation_content\/[^"']+["'][^>]*\/?>/gi;
 const imageGenPlaceholderUrlRegex = /<?https?:\/\/googleusercontent\.com\/image_generation_content\/[^\s<>)\]]+>?/gi;
+const imageGenPlaceholderBareRegex = /(?:^|[\s("'])image_generation_content\/[A-Za-z0-9_-]+/i;
+const geminiInternalSelfClosingTagRegex = /<StyleElicitation\b[^>]*\/>/gi;
+const geminiInternalPairedTagRegex = /<StyleElicitation\b[^>]*>[\s\S]*?<\/StyleElicitation>/gi;
 
 /**
- * Detect Gemini async image-generation placeholder URLs (`googleusercontent.com/image_generation_content/...`).
+ * Detect Gemini async image-generation placeholder URLs (`googleusercontent.com/image_generation_content/...`)
+ * and 2026-12 XML image tags (`<Image ... src="image_generation_content/..."/>`).
  */
 export function hasImageGenerationPlaceholder(text: string): boolean {
   if (!text) return false;
-  return /https?:\/\/googleusercontent\.com\/image_generation_content\/[^\s<>)\]]+/i.test(text);
+  return /https?:\/\/googleusercontent\.com\/image_generation_content\/[^\s<>)\]]+/i.test(text)
+    || /<Image\b[^>]*\bsrc=["'](?:https?:\/\/googleusercontent\.com\/)?image_generation_content\/[^"']+["'][^>]*\/?>/i.test(text)
+    || imageGenPlaceholderBareRegex.test(text);
+}
+
+function stripStyleElicitationTags(text: string): string {
+  const withoutSelfClosing = text.replace(geminiInternalSelfClosingTagRegex, "");
+  const lastClose = withoutSelfClosing.toLowerCase().lastIndexOf("</styleelicitation>");
+  if (lastClose === -1) return withoutSelfClosing;
+  const endPos = lastClose + "</styleelicitation>".length;
+  return withoutSelfClosing.slice(0, endPos).replace(geminiInternalPairedTagRegex, "")
+    + withoutSelfClosing.slice(endPos);
 }
 
 /**
- * Remove Gemini image-generation placeholder links while preserving meaningful caption/explanation text.
+ * Remove Gemini image-generation placeholder links/tags and internal UI tags while preserving meaningful caption text.
  */
 export function stripImagePlaceholders(text: string): string {
   if (!text) return "";
-  return text
-    .replace(imageGenPlaceholderMdRegex, "")
-    .replace(imageGenPlaceholderUrlRegex, "")
+  const cleaned = stripStyleElicitationTags(
+    text
+      .replace(imageGenPlaceholderMdRegex, "")
+      .replace(imageGenPlaceholderXmlRegex, "")
+      .replace(imageGenPlaceholderUrlRegex, ""),
+  );
+  return cleaned
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

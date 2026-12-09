@@ -265,3 +265,32 @@ test("citation filter excludes vertexaisearch grounding-api-redirect URLs across
   const protoParsed = parseGeminiProcessSessionFrames(protoRaw);
   assert.deepEqual(protoParsed.citations, [{ url: goodUrl }]);
 });
+
+test("2026-12 XML image_generation_content tags, StyleElicitation tags, and Gemini said chrome are detected and stripped", () => {
+  const xmlOnly = '<Image alt="纯白背景上的极简绿色叶子图标" src="image_generation_content/814734341408907849"/>\n\n<StyleElicitation />';
+  assert.equal(hasImageGenerationPlaceholder(xmlOnly), true);
+  assert.equal(stripImagePlaceholders(xmlOnly), "");
+
+  const xmlWithCaption = '已为你绘制图标：\n<Image alt="leaf" src="image_generation_content/998877"/>\n<StyleElicitation mode="compact"></StyleElicitation>\n希望你喜欢！';
+  assert.equal(hasImageGenerationPlaceholder(xmlWithCaption), true);
+  assert.equal(stripImagePlaceholders(xmlWithCaption), "已为你绘制图标：\n\n希望你喜欢！");
+
+  assert.equal(cleanGeminiDomText("Gemini said"), "");
+  assert.equal(cleanGeminiDomText("Gemini 说\n"), "");
+  assert.equal(cleanGeminiDomText("Gemini 說\n实际正文"), "实际正文");
+});
+
+test("stripImagePlaceholders preserves body between self-closing StyleElicitation and literal closing tag and stays linear", () => {
+  const input = "前缀\n<StyleElicitation />\n重要正文内容，绝对不应该被删掉\n解释：上面讲到 </StyleElicitation> 标签。";
+  assert.equal(
+    stripImagePlaceholders(input),
+    "前缀\n\n重要正文内容，绝对不应该被删掉\n解释：上面讲到 </StyleElicitation> 标签。",
+  );
+
+  const start = performance.now();
+  const unclosed = "<StyleElicitation>".repeat(5000);
+  assert.equal(stripImagePlaceholders(unclosed), unclosed);
+  const afterClosed = "<StyleElicitation></StyleElicitation>" + "<StyleElicitation>".repeat(5000);
+  assert.equal(stripImagePlaceholders(afterClosed), unclosed);
+  assert.ok(performance.now() - start < 200, "stripImagePlaceholders should remain linear on unclosed tags");
+});

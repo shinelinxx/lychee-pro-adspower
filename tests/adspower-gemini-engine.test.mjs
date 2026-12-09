@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 import { CdpClient } from "../server/adspower/cdp.ts";
 import { buildToggleScript, CdpGeminiEngine, GeminiProfileError } from "../server/adspower/geminiEngine.ts";
 import { LocalStore } from "../server/adspower/store.ts";
@@ -1120,6 +1121,433 @@ test("buildToggleScript covers Chinese/English image labels and applyModeOptions
     }, store, new AbortController().signal);
     assert.equal(toggleAttempts, 2);
     assert.equal(result.images.length, 1);
+  } finally {
+    client.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("CdpGeminiEngine does not exit early on stage=5 while isStreaming=true (direct prompt image gen without image:true)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-direct-img-"));
+  const store = new LocalStore(dir);
+  const engine = new CdpGeminiEngine({ pollIntervalMs: 5, settlePolls: 1, imageSettleTimeoutMs: 500 });
+  let submitted = false;
+  let pollsAfterSubmit = 0;
+  const fetchedUrls = [];
+
+  const { client, tab } = await createMockTab((command, sock) => {
+    if (command.method === "Network.getCookies") {
+      sock.reply(command, { cookies: [{ name: "__Secure-1PSID" }] });
+      return;
+    }
+    if (command.method === "Runtime.evaluate") {
+      const expr = command.params?.expression ?? "";
+      if (expr.startsWith("({ url:")) {
+        sock.reply(command, { result: { value: { url: "https://gemini.google.com/app" } } });
+      } else if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+        sock.reply(command, {
+          result: {
+            value: {
+              url: "https://gemini.google.com/app",
+              title: "Google Gemini",
+              bodyText: "",
+              hasComposer: true,
+              hasToolsTrigger: true,
+              hasSignInLink: false,
+              captchaDom: "",
+            },
+          },
+        });
+      } else if (expr.includes("composer_missing")) {
+        submitted = true;
+        sock.reply(command, { result: { value: { ok: true, method: "gem-host" } } });
+        // Early stage=5 complete frame emitted while Nano Banana 3 is still streaming
+        const earlyEnvelope = protoBytes(
+          2,
+          Buffer.concat([
+            protoVarint(1, 5),
+            protoBytes(7, protoBytes(1, protoBytes(4, protoBytes(4, protoBytes(43, "4 Neon"))))),
+          ]),
+        );
+        const earlyBody = `100\n[[5,[${JSON.stringify(earlyEnvelope.toString("base64"))}]]]\n`;
+        queueMicrotask(() => {
+          sock.frame({
+            sessionId: "sess-1",
+            method: "Runtime.bindingCalled",
+            params: {
+              name: "__lycheeGeminiReport",
+              payload: JSON.stringify({ type: "chunk", status: 200, body: earlyBody }),
+            },
+          });
+        });
+      } else if (expr.includes("credentials: \"include\"")) {
+        const match = /const targetUrl = ("[^"]+")/.exec(expr);
+        const url = match ? JSON.parse(match[1]) : "";
+        fetchedUrls.push(url);
+        sock.reply(command, {
+          result: {
+            value: url.startsWith("blob:")
+              ? { ok: true, mimeType: "image/webp", base64: Buffer.from([0x52, 0x49, 0x46, 0x46]).toString("base64") }
+              : { ok: false },
+          },
+        });
+      } else if (expr.includes("responseCount")) {
+        if (submitted) pollsAfterSubmit++;
+        if (pollsAfterSubmit === 3) {
+          // Final Nano Banana 3 frame with XML placeholder + gg-dl URL
+          const cand = Buffer.concat([
+            protoBytes(1, "rc_nb3"),
+            protoBytes(2, protoBytes(1, '<Image alt="leaf" src="image_generation_content/814734341408907849"/>\n\n<StyleElicitation />')),
+            protoBytes(12, protoBytes(1, "https://lh3.googleusercontent.com/gg-dl/mock-cors-blocked")),
+          ]);
+          const payload = Buffer.concat([protoBytes(5, cand), protoBytes(43, "Nano Banana 3")]);
+          const finalEnvelope = protoBytes(
+            2,
+            Buffer.concat([
+              protoVarint(1, 5),
+              protoBytes(7, protoBytes(1, protoBytes(4, protoBytes(4, payload)))),
+            ]),
+          );
+          const finalBody = `200\n[[11,[${JSON.stringify(finalEnvelope.toString("base64"))}]]]\n`;
+          sock.frame({
+            sessionId: "sess-1",
+            method: "Runtime.bindingCalled",
+            params: {
+              name: "__lycheeGeminiReport",
+              payload: JSON.stringify({ type: "chunk", status: 200, body: finalBody }),
+            },
+          });
+        }
+        const finished = pollsAfterSubmit >= 4;
+        sock.reply(command, {
+          result: {
+            value: {
+              url: submitted ? "https://gemini.google.com/app/directimg1" : "https://gemini.google.com/app",
+              title: "Google Gemini",
+              bodyText: "",
+              hasComposer: true,
+              hasSignInLink: false,
+              captchaDom: "",
+              isStreaming: !finished,
+              responseCount: submitted ? 1 : 0,
+              domText: !submitted ? "" : (finished ? "Gemini said" : "Generating a minimalist green leaf icon\nGemini said"),
+              domImages: finished ? [{ url: "blob:https://gemini.google.com/leaf-blob-1", alt: "AI generated" }] : [],
+              quotaBanner: "",
+            },
+          },
+        });
+      } else {
+        sock.reply(command, { result: { value: true } });
+      }
+      return;
+    }
+    sock.reply(command, {});
+  });
+
+  try {
+    const res = await engine.sendTurn(tab, {
+      prompt: "请画一张极简绿色叶子图标",
+      timeoutMs: 5_000,
+    }, store, new AbortController().signal);
+    assert.equal(res.text, "");
+    assert.equal(res.images.length, 1);
+    assert.equal(res.nativeUrl, "https://gemini.google.com/app/directimg1");
+    // Should prefer DOM blob: image and skip redundant CORS-blocked gg-dl network fetch
+    assert.deepEqual(fetchedUrls, ["blob:https://gemini.google.com/leaf-blob-1"]);
+  } finally {
+    client.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildToggleScript('image') recognizes /image route, Deselect Images chip, and delayed hydration trigger", async () => {
+  const makeEl = (props = {}) => ({
+    innerText: props.innerText ?? "",
+    attrs: props.attrs ?? {},
+    classes: new Set(props.classes ?? []),
+    getAttribute(name) { return this.attrs[name] ?? null; },
+    classList: { contains: (c) => (props.classes ?? []).includes(c) },
+    closest: () => null,
+    click: props.click ?? (() => {}),
+    dispatchEvent: () => {},
+  });
+
+  // 1. Already on /image route
+  const routeResult = await vm.runInNewContext(buildToggleScript("image"), {
+    location: { pathname: "/image" },
+    document: { querySelector: () => null, querySelectorAll: () => [], contains: () => false },
+    setTimeout,
+    MouseEvent: class {},
+  });
+  assert.deepEqual({ ...routeResult }, { found: true, active: true });
+
+  // 2. Deselect Images chip already active on /app/<id>
+  const chipResult = await vm.runInNewContext(buildToggleScript("image"), {
+    location: { pathname: "/app/abc123" },
+    document: {
+      querySelector: (sel) => (sel.includes("Deselect Image") ? makeEl() : null),
+      querySelectorAll: () => [],
+      contains: () => false,
+    },
+    setTimeout,
+    MouseEvent: class {},
+  });
+  assert.deepEqual({ ...chipResult }, { found: true, active: true });
+
+  // 3. Delayed hydration trigger + second click opens overlay with Create image
+  let triggerQueries = 0;
+  let triggerClicks = 0;
+  let menuClicked = false;
+  const menuItem = makeEl({
+    innerText: "Create image",
+    attrs: { role: "menuitemcheckbox" },
+    click: () => { menuClicked = true; },
+  });
+  const triggerBtn = makeEl({
+    attrs: { "aria-label": "Upload & tools" },
+    click: () => { triggerClicks++; },
+  });
+  const overlay = {
+    querySelector: (sel) => (triggerClicks >= 2 && sel.includes("gem-menu-item") ? menuItem : null),
+    querySelectorAll: () => (triggerClicks >= 2 ? [menuItem] : []),
+  };
+  const delayedResult = await vm.runInNewContext(buildToggleScript("image"), {
+    location: { pathname: "/app" },
+    document: {
+      querySelector: (sel) => (sel === ".cdk-overlay-container" ? overlay : null),
+      querySelectorAll: (sel) => {
+        if (sel === "button") {
+          triggerQueries++;
+          return triggerQueries >= 2 ? [triggerBtn] : [];
+        }
+        return [];
+      },
+      contains: () => false,
+    },
+    setTimeout: (fn) => setTimeout(fn, 1),
+    MouseEvent: class {},
+  });
+  assert.deepEqual({ ...delayedResult }, { found: true, active: true });
+  assert.equal(triggerClicks, 2);
+  assert.equal(menuClicked, true);
+});
+
+test("buildToggleScript('image') does not deselect quoted Chinese chip or click Nano Banana in conversation history", async () => {
+  const makeEl = (props = {}) => ({
+    innerText: props.innerText ?? "",
+    attrs: props.attrs ?? {},
+    getAttribute(name) { return this.attrs[name] ?? null; },
+    classList: { contains: (c) => (props.classes ?? []).includes(c) },
+    closest: props.closest ?? (() => null),
+    click: props.click ?? (() => {}),
+    dispatchEvent: () => {},
+  });
+
+  // 1. Quoted Chinese deselect chip in input-area-v2 must be recognized as active without clicking
+  let deselectClicked = false;
+  const quotedChip = makeEl({
+    innerText: "制作图片",
+    attrs: { "aria-label": "取消选择“制作图片”" },
+    click: () => { deselectClicked = true; },
+  });
+  const chipRes = await vm.runInNewContext(buildToggleScript("image"), {
+    location: { pathname: "/app/conv1" },
+    document: {
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel.includes("input-area-v2") ? [quotedChip] : [quotedChip]),
+      contains: () => false,
+    },
+    setTimeout: (fn) => setTimeout(fn, 1),
+    MouseEvent: class {},
+  });
+  assert.deepEqual({ ...chipRes }, { found: true, active: true });
+  assert.equal(deselectClicked, false);
+
+  // 2. Conversation history button mentioning Nano Banana must not be clicked or falsely reported active
+  let historyClicked = false;
+  const historyBtn = makeEl({
+    innerText: "Created with Nano Banana 3",
+    closest: (sel) => (sel.includes("model-response") ? {} : null),
+    click: () => { historyClicked = true; },
+  });
+  const historyRes = await vm.runInNewContext(buildToggleScript("image"), {
+    location: { pathname: "/app/conv2" },
+    document: {
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel.includes("input-area-v2") ? [] : (sel === "button" ? [] : [historyBtn])),
+      contains: () => false,
+    },
+    setTimeout: (fn) => setTimeout(fn, 1),
+    MouseEvent: class {},
+  });
+  assert.deepEqual({ ...historyRes }, { found: false, active: false });
+  assert.equal(historyClicked, false);
+
+  // 3. Nano Banana menu item inside opened overlay IS matched and clicked
+  let overlayItemClicked = false;
+  const overlayItem = makeEl({
+    innerText: "Nano Banana",
+    attrs: { role: "menuitem" },
+    click: () => { overlayItemClicked = true; },
+  });
+  let triggerClicked = false;
+  const triggerBtn = makeEl({
+    attrs: { "aria-label": "Upload & tools" },
+    click: () => { triggerClicked = true; },
+  });
+  const overlay = {
+    querySelector: () => (triggerClicked ? overlayItem : null),
+    querySelectorAll: () => (triggerClicked ? [overlayItem] : []),
+  };
+  const overlayRes = await vm.runInNewContext(buildToggleScript("image"), {
+    location: { pathname: "/app" },
+    document: {
+      querySelector: (sel) => (sel === ".cdk-overlay-container" ? overlay : null),
+      querySelectorAll: (sel) => (sel === "button" ? [triggerBtn] : []),
+      contains: () => false,
+    },
+    setTimeout: (fn) => setTimeout(fn, 1),
+    MouseEvent: class {},
+  });
+  assert.deepEqual({ ...overlayRes }, { found: true, active: true });
+  assert.equal(overlayItemClicked, true);
+});
+
+test("sendTurn resets imageWaitStartedAt when isStreaming flickers false -> true (>imageSettleTimeoutMs) -> false", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-gemini-flicker-"));
+  const store = new LocalStore(dir);
+  const engine = new CdpGeminiEngine({ pollIntervalMs: 12, settlePolls: 1, imageSettleTimeoutMs: 50 });
+
+  let submitted = false;
+  let pollsAfterSubmit = 0;
+
+  const { client, tab } = await createMockTab((command, sock) => {
+    if (command.method === "Network.getCookies") {
+      sock.reply(command, { cookies: [{ name: "__Secure-1PSID", value: "ok" }] });
+      return;
+    }
+    if (command.method === "Runtime.evaluate") {
+      const expr = String(command.params?.expression ?? "");
+      if (expr.startsWith("({ url:")) {
+        sock.reply(command, { result: { value: { url: "https://gemini.google.com/app" } } });
+      } else if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+        sock.reply(command, {
+          result: {
+            value: {
+              url: "https://gemini.google.com/app",
+              title: "Google Gemini",
+              bodyText: "",
+              hasComposer: true,
+              hasToolsTrigger: true,
+              hasSignInLink: false,
+              captchaDom: "",
+            },
+          },
+        });
+      } else if (expr.includes("composer_missing")) {
+        submitted = true;
+        sock.reply(command, { result: { value: { ok: true, method: "gem-host" } } });
+      } else if (expr.includes("credentials: \"include\"")) {
+        sock.reply(command, {
+          result: {
+            value: { ok: true, mimeType: "image/webp", base64: Buffer.from([0x52, 0x49, 0x46, 0x46]).toString("base64") },
+          },
+        });
+      } else if (expr.includes("responseCount")) {
+        if (submitted) pollsAfterSubmit++;
+        // Poll 1: brief false (starts imageWaitStartedAt)
+        // Polls 2..7: true for > 60ms (> imageSettleTimeoutMs=50)
+        // Poll 8: false without image yet (must NOT time out immediately)
+        // Poll 9: false with rendered blob image
+        const isStreaming = submitted && pollsAfterSubmit >= 2 && pollsAfterSubmit <= 7;
+        const hasBlob = submitted && pollsAfterSubmit >= 9;
+        sock.reply(command, {
+          result: {
+            value: {
+              url: "https://gemini.google.com/app/flicker1",
+              title: "Google Gemini",
+              bodyText: "",
+              hasComposer: true,
+              hasSignInLink: false,
+              captchaDom: "",
+              isStreaming,
+              responseCount: submitted ? 1 : 0,
+              domText: submitted ? '<Image alt="cat" src="image_generation_content/123"/>' : "",
+              domImages: hasBlob ? [{ url: "blob:https://gemini.google.com/flicker-img", alt: "cat" }] : [],
+              quotaBanner: "",
+            },
+          },
+        });
+      } else {
+        sock.reply(command, { result: { value: true } });
+      }
+      return;
+    }
+    sock.reply(command, {});
+  });
+
+  try {
+    const res = await engine.sendTurn(tab, {
+      prompt: "画一只猫",
+      timeoutMs: 5_000,
+    }, store, new AbortController().signal);
+    assert.equal(res.images.length, 1);
+    assert.ok(pollsAfterSubmit >= 9);
+  } finally {
+    client.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ensureConversationPage skips 2.1s tools hydration wait on captcha/login page with hidden textarea", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-gemini-captcha-fast-"));
+  const store = new LocalStore(dir);
+  const engine = new CdpGeminiEngine({ pollIntervalMs: 50, settlePolls: 1, imageSettleTimeoutMs: 50 });
+
+  let probeCount = 0;
+
+  const { client, tab } = await createMockTab((command, sock) => {
+    if (command.method === "Network.getCookies") {
+      sock.reply(command, { cookies: [{ name: "__Secure-1PSID", value: "ok" }] });
+      return;
+    }
+    if (command.method === "Runtime.evaluate") {
+      const expr = String(command.params?.expression ?? "");
+      if (expr.startsWith("({ url:")) {
+        sock.reply(command, { result: { value: { url: "about:blank" } } });
+      } else if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+        probeCount++;
+        sock.reply(command, {
+          result: {
+            value: {
+              url: "https://www.google.com/sorry/index",
+              title: "Sorry...",
+              bodyText: "unusual traffic from your computer",
+              hasComposer: true,
+              hasToolsTrigger: false,
+              hasSignInLink: false,
+              captchaDom: "iframe[src*='recaptcha']",
+            },
+          },
+        });
+      } else {
+        sock.reply(command, { result: { value: true } });
+      }
+      return;
+    }
+    sock.reply(command, {});
+  });
+
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(
+      () => engine.sendTurn(tab, { prompt: "hi", timeoutMs: 5_000 }, store, new AbortController().signal),
+      (err) => err?.profileReason === "captcha",
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(elapsedMs < 1_000, `expected fast captcha fail without 2.1s hydration wait, got ${elapsedMs}ms`);
+    // 1 probe in ensureConversationPage + 1 probe in checkPageHealth (no 6x hydrateStep probes)
+    assert.equal(probeCount, 2);
   } finally {
     client.dispose();
     await rm(dir, { recursive: true, force: true });
