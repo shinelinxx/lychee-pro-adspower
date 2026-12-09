@@ -13,6 +13,7 @@ import type { Account, Conversation, LycheeBlock, LycheeMessage } from "../../sh
 import type { BackendHealth, BackendPoolSnapshot, LycheeBackend, SendPayload } from "../backend.ts";
 import { LycheeError } from "../errors.ts";
 import { AdsPowerApi, parseProfileIds } from "./api.ts";
+import { stageAttachmentsForBrowser, type AttachmentStager, type StagedAttachments } from "./attachmentStage.ts";
 import type { CdpSocketFactory } from "./cdp.ts";
 import { CdpGeminiEngine, GeminiProfileError, type GeminiEngine, type GeminiTurnResult } from "./geminiEngine.ts";
 import { LocalStore } from "./store.ts";
@@ -38,6 +39,7 @@ export interface AdsPowerBackendDeps {
   engine?: GeminiEngine;
   now?: () => number;
   needsLoginRecoveryMs?: number;
+  stageAttachments?: AttachmentStager;
 }
 
 export interface CreateAdsPowerBackendOptions {
@@ -50,6 +52,7 @@ export interface CreateAdsPowerBackendOptions {
   now?: () => number;
   needsLoginRecoveryMs?: number;
   activeListCacheTtlMs?: number;
+  stageAttachments?: AttachmentStager;
 }
 
 function buildAssistantBlocks(result: GeminiTurnResult): LycheeBlock[] {
@@ -81,6 +84,7 @@ export class AdsPowerBackend implements LycheeBackend {
   private readonly engine: GeminiEngine;
   private readonly now: () => number;
   private readonly needsLoginRecoveryMs: number;
+  private readonly stageAttachments: AttachmentStager;
   private readonly runtimeStates = new Map<string, ProfileRuntimeState>();
   private readonly inFlight = new Set<string>();
   private rrCursor = 0;
@@ -93,6 +97,7 @@ export class AdsPowerBackend implements LycheeBackend {
     this.engine = deps.engine ?? new CdpGeminiEngine();
     this.now = deps.now ?? (() => Date.now());
     this.needsLoginRecoveryMs = Math.max(0, deps.needsLoginRecoveryMs ?? defaultNeedsLoginRecoveryMs);
+    this.stageAttachments = deps.stageAttachments ?? stageAttachmentsForBrowser;
   }
 
   async health(signal?: AbortSignal): Promise<BackendHealth> {
@@ -236,91 +241,110 @@ export class AdsPowerBackend implements LycheeBackend {
     }
 
     const conversationId = payload.conversationId ?? `conv_${randomUUID()}`;
+    const sendStartedAt = this.now();
     let lastError: unknown;
+    let staged: StagedAttachments | undefined;
 
-    for (let index = 0; index < candidates.length; index++) {
-      const profileId = candidates[index];
-      const nativeUrl = existingConv?.nativeThreads[profileId];
+    if (payload.attachments && payload.attachments.length > 0) {
+      staged = await this.stageAttachments(payload.attachments, signal);
+    }
 
-      this.inFlight.add(profileId);
-      try {
-        const result = await this.tabPool.withTab(
-          profileId,
-          (tab, tabSignal) => this.engine.sendTurn(tab, {
-            prompt: payload.text,
-            nativeUrl,
-            options: payload.options,
-            attachments: payload.attachments,
-            timeoutMs: payload.timeoutMs,
-          }, this.store, tabSignal),
-          signal,
-          { resolvedEndpoint: active.get(profileId) },
-        );
-
-        this.runtimeStates.set(profileId, { status: "ready" });
-        if (!payload.accountId && !existingConv && this.profileIds.length > 1) {
-          const succeededIdx = this.profileIds.indexOf(profileId);
-          if (succeededIdx >= 0) {
-            this.rrCursor = (succeededIdx + 1) % this.profileIds.length;
+    try {
+      for (let index = 0; index < candidates.length; index++) {
+        const profileId = candidates[index];
+        const nativeUrl = existingConv?.nativeThreads[profileId];
+        let attemptTimeoutMs = payload.timeoutMs;
+        if (index > 0) {
+          const elapsedMs = Math.max(0, this.now() - sendStartedAt);
+          const remainingMs = payload.timeoutMs - elapsedMs;
+          if (remainingMs <= 0) {
+            break;
           }
+          attemptTimeoutMs = remainingMs;
         }
 
-        const now = this.now();
-        const userMessage: LycheeMessage = {
-          id: `msg_${randomUUID()}`,
-          role: "user",
-          conversationId,
-          platform: "gemini",
-          accountId: profileId,
-          status: "ok",
-          createdAt: now,
-          blocks: [{ kind: "text", text: payload.text }],
-          ...(payload.attachments?.length && {
-            attachments: payload.attachments.map((path) => ({ url: path })),
-          }),
-        };
+        this.inFlight.add(profileId);
+        try {
+          const result = await this.tabPool.withTab(
+            profileId,
+            (tab, tabSignal) => this.engine.sendTurn(tab, {
+              prompt: payload.text,
+              nativeUrl,
+              options: payload.options,
+              attachments: staged ? [...staged.files] : undefined,
+              timeoutMs: attemptTimeoutMs,
+            }, this.store, tabSignal),
+            signal,
+            { resolvedEndpoint: active.get(profileId) },
+          );
 
-        const assistantMessage: LycheeMessage = {
-          id: `msg_${randomUUID()}`,
-          role: "assistant",
-          conversationId,
-          platform: "gemini",
-          accountId: profileId,
-          ...(result.model && { model: result.model }),
-          ...(result.nativeUrl && { nativeUrl: result.nativeUrl }),
-          status: "ok",
-          createdAt: this.now(),
-          blocks: buildAssistantBlocks(result),
-        };
+          this.runtimeStates.set(profileId, { status: "ready" });
+          if (!payload.accountId && !existingConv && this.profileIds.length > 1) {
+            const succeededIdx = this.profileIds.indexOf(profileId);
+            if (succeededIdx >= 0) {
+              this.rrCursor = (succeededIdx + 1) % this.profileIds.length;
+            }
+          }
 
-        await this.store.appendTurn({
-          conversationId,
-          profileId,
-          nativeUrl: result.nativeUrl,
-          userMessage,
-          assistantMessage,
-        }, signal);
+          const now = this.now();
+          const userMessage: LycheeMessage = {
+            id: `msg_${randomUUID()}`,
+            role: "user",
+            conversationId,
+            platform: "gemini",
+            accountId: profileId,
+            status: "ok",
+            createdAt: now,
+            blocks: [{ kind: "text", text: payload.text }],
+            ...(payload.attachments?.length && {
+              attachments: payload.attachments.map((path) => ({ url: path })),
+            }),
+          };
 
-        return assistantMessage;
-      } catch (error) {
-        lastError = error;
+          const assistantMessage: LycheeMessage = {
+            id: `msg_${randomUUID()}`,
+            role: "assistant",
+            conversationId,
+            platform: "gemini",
+            accountId: profileId,
+            ...(result.model && { model: result.model }),
+            ...(result.nativeUrl && { nativeUrl: result.nativeUrl }),
+            status: "ok",
+            createdAt: this.now(),
+            blocks: buildAssistantBlocks(result),
+          };
 
-        if (error instanceof GeminiProfileError) {
-          this.recordProfileFailure(profileId, error);
-          const hasNext = index + 1 < candidates.length;
-          if (!payload.strict && !error.hasOutput && hasNext) {
-            continue;
+          await this.store.appendTurn({
+            conversationId,
+            profileId,
+            nativeUrl: result.nativeUrl,
+            userMessage,
+            assistantMessage,
+          }, signal);
+
+          return assistantMessage;
+        } catch (error) {
+          lastError = error;
+
+          if (error instanceof GeminiProfileError) {
+            this.recordProfileFailure(profileId, error);
+            const hasNext = index + 1 < candidates.length;
+            if (!payload.strict && !error.hasOutput && hasNext) {
+              continue;
+            }
+            throw error;
+          }
+
+          if (error instanceof LycheeError && (error.kind === "disconnected" || error.kind === "offline")) {
+            this.runtimeStates.set(profileId, { status: "error", reason: error.message });
           }
           throw error;
+        } finally {
+          this.inFlight.delete(profileId);
         }
-
-        if (error instanceof LycheeError && (error.kind === "disconnected" || error.kind === "offline")) {
-          this.runtimeStates.set(profileId, { status: "error", reason: error.message });
-        }
-        throw error;
-      } finally {
-        this.inFlight.delete(profileId);
       }
+    } finally {
+      await staged?.cleanup();
     }
 
     throw lastError instanceof Error
@@ -333,7 +357,7 @@ export class AdsPowerBackend implements LycheeBackend {
   }
 
   private recordProfileFailure(profileId: string, error: GeminiProfileError) {
-    if (error.profileReason === "unsupported_mode") {
+    if (error.profileReason === "unsupported_mode" || error.profileReason === "attachment_timeout") {
       // Preserve normal chat availability; do not mark profile as needs_login or cooldown.
       return;
     }
@@ -469,5 +493,6 @@ export function createAdsPowerBackend(options: CreateAdsPowerBackendOptions = {}
     engine: options.engine,
     now: options.now,
     needsLoginRecoveryMs: options.needsLoginRecoveryMs,
+    stageAttachments: options.stageAttachments,
   });
 }

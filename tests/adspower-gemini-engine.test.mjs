@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { CdpClient } from "../server/adspower/cdp.ts";
-import { buildToggleScript, CdpGeminiEngine, GeminiProfileError } from "../server/adspower/geminiEngine.ts";
+import { attachReadyScript, buildSubmitScript, buildToggleScript, CdpGeminiEngine, GeminiProfileError, isValidSidebarConversationHref, pageProbeScript, pollStateScript } from "../server/adspower/geminiEngine.ts";
 import { LocalStore } from "../server/adspower/store.ts";
 import { MockSocket } from "./mock-cdp.mjs";
 
@@ -138,6 +138,22 @@ test("CdpGeminiEngine sendTurn handles StreamGenerate, mode toggles, DOM.setFile
                 hasComposer: true,
                 hasSignInLink: false,
                 captchaDom: "",
+              },
+            },
+          });
+          return;
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          sock.reply(command, {
+            result: {
+              value: {
+                chipCount: setFilesCalls.length,
+                chipGroup: setFilesCalls.length > 0 ? "container" : "none",
+                chipSelector: setFilesCalls.length > 0 ? "uploader-file-preview" : "",
+                groupCounts: { container: setFilesCalls.length, removeButton: 0, composerOnly: 0 },
+                hasChip: setFilesCalls.length > 0,
+                uploading: false,
+                sendReady: true,
               },
             },
           });
@@ -1550,6 +1566,2143 @@ test("ensureConversationPage skips 2.1s tools hydration wait on captcha/login pa
     assert.equal(probeCount, 2);
   } finally {
     client.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("attachReadyScript counts distinct uploader-file-preview containers instead of triple-counting nested nodes", () => {
+  const chip1 = { tag: "UPLOADER-FILE-PREVIEW" };
+  const chip2 = { tag: "UPLOADER-FILE-PREVIEW" };
+  const nestedImg1 = { tag: "IMG" };
+  const nestedImg2 = { tag: "IMG" };
+  const removeBtn1 = { tag: "BUTTON" };
+  const removeBtn2 = { tag: "BUTTON" };
+
+  const composer = {
+    querySelector: () => null,
+    querySelectorAll(sel) {
+      if (sel === "uploader-file-preview") return [chip1, chip2];
+      if (sel.includes("file-preview")) return [{ tag: "DIV" }, { tag: "DIV" }];
+      if (sel.includes("Remove file")) return [removeBtn1, removeBtn2];
+      if (sel === 'img[src^="blob:"]') return [nestedImg1, nestedImg2];
+      return [];
+    },
+  };
+  const document = {
+    querySelector(sel) {
+      if (sel.includes("input-area-v2")) return composer;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+
+  const result = vm.runInNewContext(attachReadyScript, { document });
+  assert.equal(result.chipCount, 2);
+  assert.equal(result.hasChip, true);
+  assert.equal(result.uploading, false);
+});
+
+test("attachFiles waits for all 4 expected chips + !uploading, supports non-multiple sequential fallback, and errors on upload timeout", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-multi-attach-"));
+  const store = new LocalStore(dir);
+
+  try {
+    // Case A: 4 files on multiple=true input must wait until chipCount reaches 4 and uploading becomes false
+    const engine = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      attachReadyTimeoutMs: 1_500,
+      attachFallbackDelayMs: 40,
+      attachSettleDelayMs: 0,
+    });
+    const setFilesCalls = [];
+    let attachPolls = 0;
+    let submittedAtAttachPoll = 0;
+    const states = [
+      { chipCount: 1, hasChip: true, uploading: false, sendReady: true },
+      { chipCount: 2, hasChip: true, uploading: true, sendReady: true },
+      { chipCount: 4, hasChip: true, uploading: true, sendReady: true },
+      { chipCount: 4, hasChip: true, uploading: false, sendReady: true },
+    ];
+    let submitted = false;
+
+    const { client: c1, tab: t1 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [42, 43] });
+      if (command.method === "DOM.getAttributes") {
+        const attrs = command.params?.nodeId === 42
+          ? ["type", "file", "multiple", "", "accept", ".txt,.pdf"]
+          : ["type", "file", "multiple", "", "accept", "image/*"];
+        return sock.reply(command, { attributes: attrs });
+      }
+      if (command.method === "DOM.setFileInputFiles") {
+        setFilesCalls.push(command.params);
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app" } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipCount") && expr.includes("uploading")) {
+          if (setFilesCalls.length === 0) {
+            return sock.reply(command, { result: { value: { chipCount: 0, hasChip: false, uploading: false, sendReady: true } } });
+          }
+          const idx = Math.min(attachPolls++, states.length - 1);
+          return sock.reply(command, { result: { value: states[idx] } });
+        }
+        if (expr.includes("composer_missing")) {
+          submitted = true;
+          submittedAtAttachPoll = attachPolls;
+          return sock.reply(command, { result: { value: { ok: true, method: "gem-host" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: submitted ? "https://gemini.google.com/image/imgthread99" : "https://gemini.google.com/image",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: submitted ? 1 : 0,
+                domText: submitted ? "4 images merged" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submitted ? 0 : 12,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+
+    try {
+      const res = await engine.sendTurn(
+        t1,
+        {
+          prompt: "Merge 4 JPGs",
+          attachments: ["/tmp/1.jpg", "/tmp/2.jpg", "/tmp/3.jpg", "/tmp/4.jpg"],
+          timeoutMs: 5_000,
+        },
+        store,
+        new AbortController().signal,
+      );
+      assert.equal(res.text, "4 images merged");
+      assert.equal(res.nativeUrl, "https://gemini.google.com/app/imgthread99");
+      assert.equal(setFilesCalls.length, 4, "multi-file uploads mount sequentially (1 file per call)");
+      assert.deepEqual(
+        setFilesCalls.map((c) => c.files),
+        [["/tmp/1.jpg"], ["/tmp/2.jpg"], ["/tmp/3.jpg"], ["/tmp/4.jpg"]],
+      );
+      assert.ok(submittedAtAttachPoll >= 4, "must wait for all 4 chips and uploading=false before submitting");
+    } finally {
+      c1.dispose();
+    }
+
+    // Case B: Non-multiple input mounts files sequentially one by one
+    const seqCalls = [];
+    let seqChips = 0;
+    let seqSubmitted = false;
+    const { client: c2, tab: t2 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [50] });
+      if (command.method === "DOM.getAttributes") return sock.reply(command, { attributes: ["type", "file", "accept", "image/*"] });
+      if (command.method === "DOM.setFileInputFiles") {
+        seqCalls.push(command.params.files);
+        seqChips += command.params.files.length;
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app" } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipCount") && expr.includes("uploading")) {
+          return sock.reply(command, { result: { value: { chipCount: seqChips, hasChip: seqChips > 0, uploading: false, sendReady: true } } });
+        }
+        if (expr.includes("composer_missing")) {
+          seqSubmitted = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "gem-host" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: seqSubmitted ? 1 : 0,
+                domText: seqSubmitted ? "seq ok" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: seqSubmitted ? 0 : 10,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+
+    try {
+      const res = await engine.sendTurn(
+        t2,
+        { prompt: "Sequential", attachments: ["/tmp/a.jpg", "/tmp/b.jpg"], timeoutMs: 5_000 },
+        store,
+        new AbortController().signal,
+      );
+      assert.equal(res.text, "seq ok");
+      assert.deepEqual(seqCalls, [["/tmp/a.jpg"], ["/tmp/b.jpg"]]);
+    } finally {
+      c2.dispose();
+    }
+
+    // Case C: Still uploading at attachReadyTimeoutMs throws clear timeout error instead of silent bypass
+    const timeoutEngine = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      attachReadyTimeoutMs: 35,
+      attachFallbackDelayMs: 10,
+      attachSettleDelayMs: 0,
+    });
+    const { client: c3, tab: t3 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [42] });
+      if (command.method === "DOM.getAttributes") return sock.reply(command, { attributes: ["type", "file", "multiple", ""] });
+      if (command.method === "DOM.setFileInputFiles") return sock.reply(command, {});
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app" } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipCount") && expr.includes("uploading")) {
+          return sock.reply(command, { result: { value: { chipCount: 2, hasChip: true, uploading: true, sendReady: false } } });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+
+    try {
+      await assert.rejects(
+        () => timeoutEngine.sendTurn(t3, { prompt: "Slow upload", attachments: ["/tmp/1.jpg", "/tmp/2.jpg"], timeoutMs: 5_000 }, store, new AbortController().signal),
+        (err) => err?.kind === "timeout" && /附件上传超时/.test(err.message),
+      );
+    } finally {
+      c3.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildSubmitScript never fires fake Enter when upload is active or send button is disabled", async () => {
+  async function runSubmit({ uploading = false, sendBtnDisabled = false, hasSendControl = true, clearUploadAfterAttempt = -1 }) {
+    let enterCount = 0;
+    let clicked = 0;
+    let checks = 0;
+    const editor = {
+      tagName: "DIV",
+      textContent: "",
+      innerText: "",
+      focus() {},
+      dispatchEvent(ev) {
+        if (ev?.type === "keydown" && ev?.key === "Enter") enterCount++;
+      },
+    };
+    const sendBtn = hasSendControl
+      ? {
+          hasAttribute: (attr) => attr === "disabled" && sendBtnDisabled,
+          getAttribute: (attr) => (attr === "aria-disabled" ? (sendBtnDisabled ? "true" : "false") : null),
+          click() {
+            clicked++;
+          },
+        }
+      : null;
+    const composer = {
+      querySelector(sel) {
+        if (sel.includes("progressbar")) {
+          checks++;
+          if (clearUploadAfterAttempt >= 0 && checks > clearUploadAfterAttempt) return null;
+          return uploading ? { tag: "MAT-PROGRESS-SPINNER" } : null;
+        }
+        return null;
+      },
+    };
+    const document = {
+      execCommand(_cmd, _ui, val) {
+        if (val) {
+          editor.textContent = val;
+          editor.innerText = val;
+        }
+        return true;
+      },
+      querySelector(sel) {
+        if (sel.includes("contenteditable")) return editor;
+        if (sel.includes("input-area-v2")) return composer;
+        if (sel.includes("uploader-file-preview")) return null;
+        if (sel === "gem-icon-button.send-button") return null;
+        if (sel.includes("Send")) return sendBtn;
+        return null;
+      },
+    };
+    const script = buildSubmitScript("hello", { maxWaitAttempts: 3, waitStepMs: 1 });
+    const result = await vm.runInNewContext(script, {
+      document,
+      setTimeout,
+      InputEvent: class { constructor(type) { this.type = type; } },
+      Event: class { constructor(type) { this.type = type; } },
+      KeyboardEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
+    });
+    return { result: { ...result }, enterCount, clicked };
+  }
+
+  // 1. Uploading stays active -> fails with upload_in_progress, ZERO fake Enter
+  const stillUploading = await runSubmit({ uploading: true, sendBtnDisabled: false });
+  assert.deepEqual(stillUploading.result, { ok: false, reason: "upload_in_progress" });
+  assert.equal(stillUploading.enterCount, 0);
+  assert.equal(stillUploading.clicked, 0);
+
+  // 2. Send button exists but stays disabled -> fails with send_button_disabled, ZERO fake Enter
+  const disabledBtn = await runSubmit({ uploading: false, sendBtnDisabled: true });
+  assert.deepEqual(disabledBtn.result, { ok: false, reason: "send_button_disabled" });
+  assert.equal(disabledBtn.enterCount, 0);
+  assert.equal(disabledBtn.clicked, 0);
+
+  // 3. Uploading clears on 2nd check -> clicks send button cleanly
+  const uploadClears = await runSubmit({ uploading: true, sendBtnDisabled: false, clearUploadAfterAttempt: 1 });
+  assert.deepEqual(uploadClears.result, { ok: true, method: "button" });
+  assert.equal(uploadClears.clicked, 1);
+  assert.equal(uploadClears.enterCount, 0);
+
+  // 4. Only when NO send control exists and not uploading -> Enter fallback allowed
+  const noButton = await runSubmit({ uploading: false, hasSendControl: false });
+  assert.deepEqual(noButton.result, { ok: true, method: "enter" });
+  assert.equal(noButton.enterCount, 1);
+});
+
+test("sendTurn verifies dispatched signal, retries on silent drop, and fails fast instead of hanging until timeoutMs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-dispatch-"));
+  const store = new LocalStore(dir);
+
+  try {
+    // Case A: First click is silently ignored, retry succeeds and dispatches
+    let submitCalls = 0;
+    const engine = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      dispatchConfirmTimeoutMs: 25,
+      maxSubmitRetries: 2,
+    });
+    const { client: c1, tab: t1 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/image" } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/image", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("composer_missing")) {
+          submitCalls++;
+          return sock.reply(command, { result: { value: { ok: true, method: submitCalls === 1 ? "gem-host" : "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          const accepted = submitCalls >= 2;
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/image",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: accepted ? 1 : 0,
+                domText: accepted ? "retry dispatched ok" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: accepted ? 0 : 18,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+
+    try {
+      const res = await engine.sendTurn(t1, { prompt: "Retry dispatch", timeoutMs: 5_000 }, store, new AbortController().signal);
+      assert.equal(res.text, "retry dispatched ok");
+      assert.equal(submitCalls, 2);
+    } finally {
+      c1.dispose();
+    }
+
+    // Case B: All retries silently ignored -> fails fast well before 10s timeoutMs
+    let failSubmitCalls = 0;
+    const { client: c2, tab: t2 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/image" } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/image", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("composer_missing")) {
+          failSubmitCalls++;
+          return sock.reply(command, { result: { value: { ok: true, method: "gem-host" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/image",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: 0,
+                domText: "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: 18,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+
+    const startedAt = Date.now();
+    try {
+      await assert.rejects(
+        () => engine.sendTurn(t2, { prompt: "Never dispatched", timeoutMs: 10_000 }, store, new AbortController().signal),
+        (err) => err?.kind === "protocol" && /未能成功提交/.test(err.message),
+      );
+      assert.equal(failSubmitCalls, 3);
+      assert.ok(Date.now() - startedAt < 1_000, "must fail fast instead of hanging until 10s timeoutMs");
+    } finally {
+      c2.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("attachFiles waits for delayed input[type=file] hydration on image:false without failing prematurely", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-delayed-input-"));
+  const store = new LocalStore(dir);
+  const engine = new CdpGeminiEngine({
+    pollIntervalMs: 50,
+    settlePolls: 1,
+    attachReadyTimeoutMs: 1_500,
+    attachFallbackDelayMs: 100,
+    attachSettleDelayMs: 0,
+    dispatchConfirmTimeoutMs: 100,
+  });
+
+  let queryAllCalls = 0;
+  let setFilesCalled = 0;
+  let submitted = false;
+
+  const { client, tab } = await createMockTab((command, sock) => {
+    if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+    if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+    if (command.method === "DOM.querySelectorAll") {
+      queryAllCalls++;
+      // Simulate delayed Angular hydration: first 2 queries see 0 file inputs, 3rd query sees mounted input
+      return sock.reply(command, { nodeIds: queryAllCalls >= 3 ? [77] : [] });
+    }
+    if (command.method === "DOM.querySelector") return sock.reply(command, { nodeId: 0 });
+    if (command.method === "DOM.getAttributes") return sock.reply(command, { attributes: ["type", "file", "multiple", ""] });
+    if (command.method === "DOM.setFileInputFiles") {
+      setFilesCalled++;
+      return sock.reply(command, {});
+    }
+    if (command.method === "Runtime.evaluate") {
+      const expr = String(command.params?.expression ?? "");
+      if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+      if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+        return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+      }
+      if (expr.includes("chipCount") && expr.includes("uploading")) {
+        return sock.reply(command, {
+          result: { value: { chipCount: setFilesCalled > 0 ? 3 : 0, hasChip: setFilesCalled > 0, uploading: false, sendReady: true } },
+        });
+      }
+      if (expr.includes("composer_missing")) {
+        submitted = true;
+        return sock.reply(command, { result: { value: { ok: true, method: "gem-host" } } });
+      }
+      if (expr.includes("responseCount")) {
+        return sock.reply(command, {
+          result: {
+            value: {
+              url: "https://gemini.google.com/app",
+              title: "Gemini",
+              bodyText: "",
+              hasComposer: true,
+              hasSignInLink: false,
+              captchaDom: "",
+              isStreaming: false,
+              responseCount: submitted ? 1 : 0,
+              domText: submitted ? "3 files analyzed" : "",
+              domImages: [],
+              quotaBanner: "",
+              composerTextLen: submitted ? 0 : 12,
+            },
+          },
+        });
+      }
+      return sock.reply(command, { result: { value: true } });
+    }
+    sock.reply(command, {});
+  });
+
+  try {
+    const res = await engine.sendTurn(
+      tab,
+      { prompt: "Analyze 3 files", attachments: ["/tmp/1.jpg", "/tmp/2.jpg", "/tmp/3.jpg"], timeoutMs: 10_000 },
+      store,
+      new AbortController().signal,
+    );
+    assert.equal(res.text, "3 files analyzed");
+    assert.equal(queryAllCalls, 5, "3 hydration queries + 2 refreshes for sequential files #2 and #3");
+    assert.equal(setFilesCalled, 3, "3 files mounted sequentially");
+  } finally {
+    client.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ISS-017: attachReadyScript & attachFiles align baseline per selector group (no 60s stall or duplicate upload) and honor alternateImageInput.multiple", async () => {
+  // 1. VM check: baseline mat-chip -> 4 uploader-file-preview switches chipGroup cleanly
+  const makeComposer = (previewsCount, hasMatChip) => ({
+    querySelector: (sel) => (sel.includes("progressbar") ? null : null),
+    querySelectorAll: (sel) => {
+      if (sel === "uploader-file-preview") return Array.from({ length: previewsCount }, () => ({}));
+      if (sel === "mat-chip") return hasMatChip ? [{}] : [];
+      return [];
+    },
+  });
+  const runAttachReady = (composer) => vm.runInNewContext(attachReadyScript, {
+    document: {
+      querySelector: (sel) => (sel.includes("input-area-v2") ? composer : null),
+      querySelectorAll: () => [],
+    },
+  });
+  const baseRes = runAttachReady(makeComposer(0, true));
+  assert.equal(baseRes.chipGroup, "composerOnly");
+  assert.equal(baseRes.chipCount, 1);
+  assert.equal(baseRes.groupCounts.container, 0);
+  assert.equal(baseRes.groupCounts.composerOnly, 1);
+
+  const afterRes = runAttachReady(makeComposer(4, true));
+  assert.equal(afterRes.chipGroup, "container");
+  assert.equal(afterRes.chipCount, 4);
+  assert.equal(afterRes.groupCounts.container, 4);
+
+  const dir = await mkdtemp(join(tmpdir(), "lychee-iss017-"));
+  const store = new LocalStore(dir);
+  try {
+    // 2. 4 images + baseline mat-chip must match immediately without stalling attachReadyTimeoutMs
+    const engine4 = new CdpGeminiEngine({
+      pollIntervalMs: 10,
+      settlePolls: 1,
+      attachReadyTimeoutMs: 600,
+      attachFallbackDelayMs: 40,
+      attachSettleDelayMs: 0,
+      dispatchConfirmTimeoutMs: 60,
+    });
+    const setFiles4 = [];
+    let submitted4 = false;
+    const { client: c4, tab: t4 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [41, 42] });
+      if (command.method === "DOM.getAttributes") {
+        const nid = command.params?.nodeId;
+        return sock.reply(command, {
+          attributes: nid === 41 ? ["type", "file", "multiple", ""] : ["type", "file", "accept", "image/*", "multiple", ""],
+        });
+      }
+      if (command.method === "DOM.setFileInputFiles") {
+        setFiles4.push({ nodeId: command.params.nodeId, files: command.params.files });
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          const mounted = setFiles4.length > 0;
+          return sock.reply(command, {
+            result: {
+              value: mounted
+                ? { chipCount: 4, chipGroup: "container", chipSelector: "uploader-file-preview", groupCounts: { container: 4, removeButton: 0, composerOnly: 1 }, hasChip: true, uploading: false, sendReady: true }
+                : { chipCount: 1, chipGroup: "composerOnly", chipSelector: "mat-chip", groupCounts: { container: 0, removeButton: 0, composerOnly: 1 }, hasChip: true, uploading: false, sendReady: true },
+            },
+          });
+        }
+        if (expr.includes("composer_missing")) {
+          submitted4 = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app/ok4",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: submitted4 ? 1 : 0,
+                domText: submitted4 ? "4 images ok" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submitted4 ? 0 : 10,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    const t4Start = Date.now();
+    try {
+      const res4 = await engine4.sendTurn(
+        t4,
+        { prompt: "4 pics", attachments: ["/tmp/1.jpg", "/tmp/2.jpg", "/tmp/3.jpg", "/tmp/4.jpg"], timeoutMs: 5_000 },
+        store,
+        new AbortController().signal,
+      );
+      assert.equal(res4.text, "4 images ok");
+      assert.equal(setFiles4.length, 4, "4 images mount sequentially on primary input");
+      assert.ok(setFiles4.every((call) => call.nodeId === 41 && call.files.length === 1));
+      assert.ok(Date.now() - t4Start < 400, "must not stall full attachReadyTimeoutMs on group switch");
+    } finally {
+      c4.dispose();
+    }
+
+    // 3. 1 image + baseline mat-chip + alternateImageInput must NOT duplicate-upload onto alternateImageInput
+    const setFiles1 = [];
+    let submitted1 = false;
+    const { client: c1, tab: t1 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [41, 42] });
+      if (command.method === "DOM.getAttributes") {
+        const nid = command.params?.nodeId;
+        return sock.reply(command, {
+          attributes: nid === 41 ? ["type", "file", "multiple", ""] : ["type", "file", "accept", "image/*"],
+        });
+      }
+      if (command.method === "DOM.setFileInputFiles") {
+        setFiles1.push({ nodeId: command.params.nodeId, files: command.params.files });
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          const mounted = setFiles1.length > 0;
+          return sock.reply(command, {
+            result: {
+              value: mounted
+                ? { chipCount: 1, chipGroup: "container", chipSelector: "uploader-file-preview", groupCounts: { container: 1, removeButton: 0, composerOnly: 1 }, hasChip: true, uploading: false, sendReady: true }
+                : { chipCount: 1, chipGroup: "composerOnly", chipSelector: "mat-chip", groupCounts: { container: 0, removeButton: 0, composerOnly: 1 }, hasChip: true, uploading: false, sendReady: true },
+            },
+          });
+        }
+        if (expr.includes("composer_missing")) {
+          submitted1 = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app/ok1",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: submitted1 ? 1 : 0,
+                domText: submitted1 ? "1 image ok" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submitted1 ? 0 : 10,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      const res1 = await engine4.sendTurn(
+        t1,
+        { prompt: "1 pic", attachments: ["/tmp/single.jpg"], timeoutMs: 5_000 },
+        store,
+        new AbortController().signal,
+      );
+      assert.equal(res1.text, "1 image ok");
+      assert.deepEqual(setFiles1, [{ nodeId: 41, files: ["/tmp/single.jpg"] }]);
+    } finally {
+      c1.dispose();
+    }
+
+    // 4. Non-multiple alternateImageInput fallback re-queries fresh nodeId and mounts sequentially (1 file/call)
+    const setFilesAlt = [];
+    let queryCount = 0;
+    let altMounted = 0;
+    let submittedAlt = false;
+    const { client: cAlt, tab: tAlt } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") {
+        queryCount++;
+        return sock.reply(command, { nodeIds: queryCount === 1 ? [51, 52] : [51, 99] });
+      }
+      if (command.method === "DOM.getAttributes") {
+        const nid = command.params?.nodeId;
+        if (nid === 51) return sock.reply(command, { attributes: ["type", "file", "multiple", ""] });
+        // alternate image input has NO `multiple` attribute
+        return sock.reply(command, { attributes: ["type", "file", "accept", "image/*"] });
+      }
+      if (command.method === "DOM.setFileInputFiles") {
+        setFilesAlt.push({ nodeId: command.params.nodeId, files: command.params.files });
+        if (command.params.nodeId === 99) altMounted += command.params.files.length;
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                chipCount: altMounted,
+                chipGroup: altMounted > 0 ? "container" : "none",
+                chipSelector: altMounted > 0 ? "uploader-file-preview" : "",
+                groupCounts: { container: altMounted, removeButton: 0, composerOnly: 0 },
+                hasChip: altMounted > 0,
+                uploading: false,
+                sendReady: true,
+              },
+            },
+          });
+        }
+        if (expr.includes("composer_missing")) {
+          submittedAlt = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app/ok-alt",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: submittedAlt ? 1 : 0,
+                domText: submittedAlt ? "alt sequential ok" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submittedAlt ? 0 : 10,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      const resAlt = await engine4.sendTurn(
+        tAlt,
+        { prompt: "2 pics", attachments: ["/tmp/a.jpg", "/tmp/b.jpg"], timeoutMs: 5_000 },
+        store,
+        new AbortController().signal,
+      );
+      assert.equal(resAlt.text, "alt sequential ok");
+      assert.deepEqual(setFilesAlt, [
+        { nodeId: 51, files: ["/tmp/a.jpg"] },
+        { nodeId: 99, files: ["/tmp/a.jpg"] },
+        { nodeId: 99, files: ["/tmp/b.jpg"] },
+      ]);
+    } finally {
+      cAlt.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ISS-018: buildSubmitScript forbids sendHost bypass on disabled sendBtn, pollStateScript handles textarea/missing composer, and sendTurn passes >20s CDP timeout & preserves late dispatch", async () => {
+  // 1. buildSubmitScript must NOT click sendHost while inner sendBtn is disabled
+  let hostClicks = 0;
+  let btnClicks = 0;
+  let pollTicks = 0;
+  const editor = { tagName: "DIV", focus() {}, textContent: "", innerText: "", dispatchEvent() {} };
+  const sendHost = { hasAttribute: () => false, getAttribute: () => null, click: () => { hostClicks++; } };
+  const sendBtn = {
+    get disabled() { return pollTicks < 3; },
+    hasAttribute: (name) => name === "disabled" && pollTicks < 3,
+    getAttribute: () => null,
+    click: () => { btnClicks++; },
+  };
+  const submitRes = await vm.runInNewContext(
+    buildSubmitScript("hello", { fillEditor: false, preferButton: true, maxWaitAttempts: 5, waitStepMs: 1 }),
+    {
+      document: {
+        querySelector: (sel) => {
+          if (sel.includes("rich-textarea")) return editor;
+          if (sel === "gem-icon-button.send-button") {
+            pollTicks++;
+            return sendHost;
+          }
+          if (sel.includes("button.send-button")) return sendBtn;
+          return null;
+        },
+        querySelectorAll: () => [],
+      },
+      setTimeout: (fn) => setTimeout(fn, 1),
+      Event: class {},
+      InputEvent: class {},
+      KeyboardEvent: class {},
+    },
+  );
+  assert.deepEqual({ ...submitRes }, { ok: true, method: "button" });
+  assert.equal(hostClicks, 0);
+  assert.equal(btnClicks, 1);
+  assert.ok(pollTicks >= 3);
+
+  // 2. pollStateScript reads <textarea>.value and returns undefined when composer is missing
+  const textareaPoll = vm.runInNewContext(pollStateScript, {
+    location: { href: "https://gemini.google.com/app" },
+    document: {
+      title: "Gemini",
+      body: { innerText: "" },
+      querySelector: (sel) => (sel.includes("rich-textarea") ? { tagName: "TEXTAREA", value: "draft text", innerText: "", textContent: "" } : null),
+      querySelectorAll: () => [],
+    },
+  });
+  assert.equal(textareaPoll.composerTextLen, "draft text".length);
+
+  const missingComposerPoll = vm.runInNewContext(pollStateScript, {
+    location: { href: "https://gemini.google.com/app" },
+    document: {
+      title: "Gemini",
+      body: { innerText: "" },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+  });
+  assert.equal(missingComposerPoll.composerTextLen, undefined);
+
+  // 3. sendTurn passes timeoutMs >= 25_000 for hasAttachments submit & preserves late-dispatched reply
+  const dir = await mkdtemp(join(tmpdir(), "lychee-iss018-"));
+  const store = new LocalStore(dir);
+  const engine = new CdpGeminiEngine({
+    pollIntervalMs: 10,
+    settlePolls: 1,
+    attachReadyTimeoutMs: 500,
+    attachFallbackDelayMs: 40,
+    attachSettleDelayMs: 0,
+    dispatchConfirmTimeoutMs: 25,
+    maxSubmitRetries: 2,
+  });
+
+  const evalTimeouts = [];
+  let submitCalls = 0;
+  let lateDispatched = false;
+  let boundSocket;
+
+  const { client, tab, socket } = await createMockTab((command, sock) => {
+    boundSocket = sock;
+    if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+    if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+    if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [41] });
+    if (command.method === "DOM.getAttributes") return sock.reply(command, { attributes: ["type", "file", "multiple", ""] });
+    if (command.method === "DOM.setFileInputFiles") return sock.reply(command, {});
+    if (command.method === "Runtime.evaluate") {
+      const expr = String(command.params?.expression ?? "");
+      if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+      if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+        return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+      }
+      if (expr.includes("chipGroup") && expr.includes("uploading")) {
+        return sock.reply(command, { result: { value: { chipCount: 1, chipGroup: "container", chipSelector: "uploader-file-preview", groupCounts: { container: 1, removeButton: 0, composerOnly: 0 }, hasChip: true, uploading: false, sendReady: true } } });
+      }
+      if (expr.includes("composer_missing")) {
+        submitCalls++;
+        if (submitCalls === 1) {
+          return sock.reply(command, { result: { value: { ok: true, method: "gem-host" } } });
+        }
+        // Simulate late network dispatch arriving right as retry attempt hits send_button_disabled
+        lateDispatched = true;
+        const inner = JSON.stringify([null, ["c_late", "r_late"], null, null, [["rc_1", ["Late reply preserved"]]]]);
+        const body = `)]}'\n\n99\n${JSON.stringify([["wrb.fr", null, inner]])}\n`;
+        boundSocket.frame({
+          sessionId: "sess-1",
+          method: "Runtime.bindingCalled",
+          params: {
+            name: "__lycheeGeminiReport",
+            payload: JSON.stringify({ type: "chunk", status: 200, body }),
+          },
+        });
+        boundSocket.frame({
+          sessionId: "sess-1",
+          method: "Runtime.bindingCalled",
+          params: {
+            name: "__lycheeGeminiReport",
+            payload: JSON.stringify({ type: "done", status: 200 }),
+          },
+        });
+        return sock.reply(command, { result: { value: { ok: false, reason: "send_button_disabled" } } });
+      }
+      if (expr.includes("responseCount")) {
+        return sock.reply(command, {
+          result: {
+            value: {
+              url: "https://gemini.google.com/app/c_late",
+              title: "Gemini",
+              bodyText: "",
+              hasComposer: true,
+              hasSignInLink: false,
+              captchaDom: "",
+              isStreaming: false,
+              responseCount: lateDispatched ? 1 : 0,
+              domText: lateDispatched ? "Late reply preserved" : "",
+              domImages: [],
+              quotaBanner: "",
+              composerTextLen: lateDispatched ? 0 : 12,
+            },
+          },
+        });
+      }
+      return sock.reply(command, { result: { value: true } });
+    }
+    sock.reply(command, {});
+  });
+
+  // Spy on tab.send to capture timeoutMs passed for buildSubmitScript
+  const origSend = tab.send.bind(tab);
+  tab.send = (method, params, options) => {
+    if (method === "Runtime.evaluate" && String(params?.expression ?? "").includes("composer_missing")) {
+      evalTimeouts.push(options?.timeoutMs);
+    }
+    return origSend(method, params, options);
+  };
+
+  try {
+    const res = await engine.sendTurn(
+      tab,
+      { prompt: "late test", attachments: ["/tmp/one.jpg"], timeoutMs: 5_000 },
+      store,
+      new AbortController().signal,
+    );
+    assert.equal(res.text, "Late reply preserved");
+    assert.ok(evalTimeouts.length >= 1 && evalTimeouts[0] >= 25_000, `expected submit timeoutMs >= 25000, got ${evalTimeouts[0]}`);
+  } finally {
+    client.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ISS-020: sendTurn maps deadline expiry during attachFiles to timeout and ensureConversationPage waits for stale attachments to clear", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-iss020-"));
+  const store = new LocalStore(dir);
+  try {
+    // 1. Deadline expiring during attachFiles must throw LycheeError("timeout"), not "cancelled"
+    const engineTimeout = new CdpGeminiEngine({
+      pollIntervalMs: 10,
+      settlePolls: 1,
+      attachReadyTimeoutMs: 5_000,
+      attachFallbackDelayMs: 5_000,
+      attachSettleDelayMs: 0,
+    });
+    const { client: c1, tab: t1 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [41] });
+      if (command.method === "DOM.getAttributes") return sock.reply(command, { attributes: ["type", "file", "multiple", ""] });
+      if (command.method === "DOM.setFileInputFiles") return sock.reply(command, {});
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          return sock.reply(command, { result: { value: { chipCount: 0, chipGroup: "none", chipSelector: "", groupCounts: { container: 0, removeButton: 0, composerOnly: 0 }, hasChip: false, uploading: true, sendReady: false } } });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      await assert.rejects(
+        () => engineTimeout.sendTurn(t1, { prompt: "slow attach", attachments: ["/tmp/big.jpg"], timeoutMs: 60 }, store, new AbortController().signal),
+        (err) => err?.kind === "timeout",
+      );
+    } finally {
+      c1.dispose();
+    }
+
+    // 2. ensureConversationPage refreshing /app for hasStaleAttachments waits until probe reports !hasStaleAttachments
+    const engineStale = new CdpGeminiEngine({ pollIntervalMs: 10, settlePolls: 1, dispatchConfirmTimeoutMs: 50 });
+    let navCount = 0;
+    let pageProbeCalls = 0;
+    let submitted = false;
+    const { client: c2, tab: t2 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "Page.navigate") {
+        navCount++;
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: true } } });
+        }
+        if (expr.includes("hasToolsTrigger")) {
+          pageProbeCalls++;
+          // First probe after Page.navigate still sees old dirty DOM; second probe sees clean page
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasToolsTrigger: true,
+                hasStaleAttachments: pageProbeCalls === 1,
+                hasSignInLink: false,
+                captchaDom: "",
+              },
+            },
+          });
+        }
+        if (expr.includes("composer_missing")) {
+          submitted = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app/clean",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: submitted ? 1 : 0,
+                domText: submitted ? "clean page ok" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submitted ? 0 : 8,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      const res = await engineStale.sendTurn(t2, { prompt: "fresh", timeoutMs: 5_000 }, store, new AbortController().signal);
+      assert.equal(res.text, "clean page ok");
+      assert.equal(navCount, 1);
+      // 2 probes inside ensureConversationPage (1 dirty + 1 clean) + 1 probe in probeLogin
+      assert.ok(pageProbeCalls >= 3, `expected >= 3 page probes (dirty then clean + login), got ${pageProbeCalls}`);
+    } finally {
+      c2.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("T-047: attachReadyScript ignores hidden spinners, sequential multi-file shares total timeout budget, refreshes nodeId, and throws GeminiProfileError(attachment_timeout)", async () => {
+  // 1. Hidden / aria-hidden spinner inside composer must NOT trigger uploading=true
+  const hiddenSpinner = {
+    getAttribute: (name) => (name === "aria-hidden" ? "true" : null),
+    _style: { display: "block", visibility: "visible", opacity: "1" },
+  };
+  const displayNoneSpinner = {
+    getAttribute: () => null,
+    _style: { display: "none", visibility: "visible", opacity: "1" },
+  };
+  const visibleSpinner = {
+    getAttribute: () => null,
+    _style: { display: "block", visibility: "visible", opacity: "1" },
+  };
+  const runHiddenCheck = (spinners) => vm.runInNewContext(attachReadyScript, {
+    getComputedStyle: (el) => el._style,
+    document: {
+      querySelector: (sel) => {
+        if (sel.includes("input-area-v2")) {
+          return {
+            querySelectorAll: (s) => {
+              if (s.includes("mat-progress-spinner")) return spinners;
+              if (s === "uploader-file-preview") return [{ id: 1 }];
+              return [];
+            },
+          };
+        }
+        return null;
+      },
+      querySelectorAll: () => [],
+    },
+  });
+  const resHidden = runHiddenCheck([hiddenSpinner, displayNoneSpinner]);
+  assert.equal(resHidden.uploading, false, "hidden/aria-hidden spinners must not report uploading=true");
+  assert.equal(resHidden.chipCount, 1);
+  const resVisible = runHiddenCheck([hiddenSpinner, visibleSpinner]);
+  assert.equal(resVisible.uploading, true, "visible spinner must report uploading=true");
+
+  // 2. Multi-file sequential upload refreshes nodeId on re-render and shares single total attachReadyTimeoutMs budget
+  const dir = await mkdtemp(join(tmpdir(), "lychee-t047-"));
+  const store = new LocalStore(dir);
+  try {
+    const engine = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      attachReadyTimeoutMs: 500,
+      attachFallbackDelayMs: 40,
+      attachSettleDelayMs: 0,
+      dispatchConfirmTimeoutMs: 60,
+    });
+    const calls = [];
+    let queryIdx = 0;
+    let mounted = 0;
+    let submitted = false;
+    const { client: c1, tab: t1 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") {
+        queryIdx++;
+        // Simulate Angular re-rendering the primary file input with a new nodeId after each upload
+        return sock.reply(command, { nodeIds: [100 + queryIdx, 200 + queryIdx] });
+      }
+      if (command.method === "DOM.getAttributes") {
+        const nid = command.params?.nodeId;
+        return sock.reply(command, {
+          attributes: nid < 200 ? ["type", "file", "multiple", ""] : ["type", "file", "multiple", "", "accept", "image/*"],
+        });
+      }
+      if (command.method === "DOM.setFileInputFiles") {
+        calls.push({ nodeId: command.params.nodeId, files: command.params.files });
+        mounted += command.params.files.length;
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                chipCount: mounted,
+                chipGroup: mounted > 0 ? "container" : "none",
+                chipSelector: mounted > 0 ? "uploader-file-preview" : "",
+                groupCounts: { container: mounted, removeButton: 0, composerOnly: 0 },
+                hasChip: mounted > 0,
+                uploading: false,
+                sendReady: true,
+              },
+            },
+          });
+        }
+        if (expr.includes("composer_missing")) {
+          submitted = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/image/t047ok",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: submitted ? 1 : 0,
+                domText: submitted ? "t047 sequential ok" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submitted ? 0 : 10,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      const res = await engine.sendTurn(
+        t1,
+        { prompt: "4 HD JPGs", attachments: ["/tmp/1.jpg", "/tmp/2.jpg", "/tmp/3.jpg", "/tmp/4.jpg"], timeoutMs: 5_000 },
+        store,
+        new AbortController().signal,
+      );
+      assert.equal(res.text, "t047 sequential ok");
+      assert.deepEqual(calls, [
+        { nodeId: 101, files: ["/tmp/1.jpg"] },
+        { nodeId: 102, files: ["/tmp/2.jpg"] },
+        { nodeId: 103, files: ["/tmp/3.jpg"] },
+        { nodeId: 104, files: ["/tmp/4.jpg"] },
+      ]);
+    } finally {
+      c1.dispose();
+    }
+
+    // 3. Shared total budget timeout throws GeminiProfileError(attachment_timeout, kind=timeout, hasOutput=false)
+    const timeoutEngine = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      attachReadyTimeoutMs: 45,
+      attachFallbackDelayMs: 15,
+      attachSettleDelayMs: 0,
+    });
+    const { client: c2, tab: t2 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [41] });
+      if (command.method === "DOM.getAttributes") return sock.reply(command, { attributes: ["type", "file", "multiple", ""] });
+      if (command.method === "DOM.setFileInputFiles") return sock.reply(command, {});
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                chipCount: 1,
+                chipGroup: "container",
+                chipSelector: "uploader-file-preview",
+                groupCounts: { container: 1, removeButton: 0, composerOnly: 0 },
+                hasChip: true,
+                uploading: true,
+                sendReady: true,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    const tTimeoutStart = Date.now();
+    try {
+      await assert.rejects(
+        () => timeoutEngine.sendTurn(
+          t2,
+          { prompt: "stuck upload", attachments: ["/tmp/1.jpg", "/tmp/2.jpg"], timeoutMs: 5_000 },
+          store,
+          new AbortController().signal,
+        ),
+        (err) => err instanceof GeminiProfileError
+          && err.profileReason === "attachment_timeout"
+          && err.kind === "timeout"
+          && err.hasOutput === false
+          && /附件上传超时/.test(err.message),
+      );
+      assert.ok(Date.now() - tTimeoutStart < 400, "must enforce single shared attachReadyTimeoutMs budget");
+    } finally {
+      c2.dispose();
+    }
+
+    // 4. Route bounce (/image -> /app without conversation ID) must NOT trigger false dispatched=true
+    const routeBounceEngine = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      dispatchConfirmTimeoutMs: 25,
+      maxSubmitRetries: 1,
+    });
+    let bounceSubmitCalls = 0;
+    const { client: c3, tab: t3 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/image", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("composer_missing")) {
+          bounceSubmitCalls++;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          // Baseline is /image, after submit it bounces to /app (no conversation ID) while composer still holds 2800 chars
+          const url = bounceSubmitCalls === 0 ? "https://gemini.google.com/image" : "https://gemini.google.com/app";
+          return sock.reply(command, {
+            result: {
+              value: {
+                url,
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: 0,
+                domText: "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: 2800,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      await assert.rejects(
+        () => routeBounceEngine.sendTurn(t3, { prompt: "long prompt", timeoutMs: 3_000 }, store, new AbortController().signal),
+        (err) => err?.kind === "protocol" && /未能成功提交/.test(err.message),
+      );
+      assert.equal(bounceSubmitCalls, 2, "must retry instead of treating /image -> /app bounce as dispatched");
+    } finally {
+      c3.dispose();
+    }
+
+    // 5. Sidebar thread recovery: when POST /v1/processSession dispatches on /image but tab fails to navigate,
+    //    detect new topConversationHref in sidebar and navigate to recover the generated response.
+    const recoverEngine = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      dispatchConfirmTimeoutMs: 40,
+      maxSubmitRetries: 0,
+    });
+    const navUrls = [];
+    let recoveredNav = false;
+    let recoverPolls = 0;
+    const { client: c4, tab: t4 } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "Page.navigate") {
+        navUrls.push(command.params?.url);
+        if (String(command.params?.url || "").includes("/app/newthread99")) {
+          recoveredNav = true;
+        }
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/image", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("composer_missing")) {
+          queueMicrotask(() => {
+            sock.frame({
+              sessionId: "sess-1",
+              method: "Runtime.bindingCalled",
+              params: {
+                name: "__lycheeGeminiReport",
+                payload: JSON.stringify({ type: "dispatch", isProcessSession: true }),
+              },
+            });
+          });
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          recoverPolls++;
+          if (recoveredNav) {
+            return sock.reply(command, {
+              result: {
+                value: {
+                  url: "https://gemini.google.com/app/newthread99",
+                  title: "Gemini",
+                  bodyText: "",
+                  hasComposer: true,
+                  hasSignInLink: false,
+                  captchaDom: "",
+                  isStreaming: false,
+                  responseCount: 1,
+                  domText: "Recovered image thread",
+                  domImages: [],
+                  quotaBanner: "",
+                  composerTextLen: 0,
+                  topConversationHref: "/app/newthread99",
+                },
+              },
+            });
+          }
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/image",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: 0,
+                domText: "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: 2800,
+                topConversationHref: recoverPolls <= 1 ? "/app/oldthread01" : "/app/newthread99",
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      const res = await recoverEngine.sendTurn(t4, { prompt: "Recover me", timeoutMs: 5_000 }, store, new AbortController().signal);
+      assert.equal(res.text, "Recovered image thread");
+      assert.equal(res.nativeUrl, "https://gemini.google.com/app/newthread99");
+      assert.ok(navUrls.includes("https://gemini.google.com/app/newthread99"), "must navigate to newly created sidebar thread");
+    } finally {
+      c4.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("T-049 ISS-021 regression: no early fallback without alternate input or on freshAlternate, and multi-file first-image timeout throws attachment_timeout", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-iss021-"));
+  const store = new LocalStore(dir);
+
+  try {
+    // probe1A: Single file input (no alternate image/*), 4 HD images where 1st image preview appears AFTER attachFallbackDelayMs (60ms > 15ms)
+    // Must wait within attachReadyTimeoutMs and mount all 4 files instead of early-exiting at fallbackMs and skipping files 2..4.
+    const engine1A = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      attachReadyTimeoutMs: 600,
+      attachFallbackDelayMs: 15,
+      attachSettleDelayMs: 0,
+    });
+    const setFiles1A = [];
+    let firstMountAt1A = 0;
+    let submitted1A = false;
+    const { client: c1A, tab: t1A } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [61] });
+      if (command.method === "DOM.getAttributes") return sock.reply(command, { attributes: ["type", "file", "multiple", "", "accept", "*/*"] });
+      if (command.method === "DOM.setFileInputFiles") {
+        setFiles1A.push(command.params);
+        if (setFiles1A.length === 1) firstMountAt1A = Date.now();
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          // 1st file takes 60ms (> 15ms fallbackMs) to render its preview chip; subsequent files render immediately
+          const rendered = setFiles1A.length === 0
+            ? 0
+            : (setFiles1A.length === 1 && Date.now() - firstMountAt1A < 60 ? 0 : setFiles1A.length);
+          return sock.reply(command, {
+            result: {
+              value: {
+                chipCount: rendered,
+                chipGroup: rendered > 0 ? "container" : "none",
+                chipSelector: rendered > 0 ? "uploader-file-preview" : "",
+                groupCounts: { container: rendered, removeButton: 0, composerOnly: 0 },
+                hasChip: rendered > 0,
+                uploading: false,
+                sendReady: true,
+              },
+            },
+          });
+        }
+        if (expr.includes("composer_missing")) {
+          submitted1A = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app/probe1a001",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: submitted1A ? 1 : 0,
+                domText: submitted1A ? "probe1A all 4 mounted" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submitted1A ? 0 : 10,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      const res = await engine1A.sendTurn(
+        t1A,
+        { prompt: "4 HD single input", attachments: ["/tmp/1.jpg", "/tmp/2.jpg", "/tmp/3.jpg", "/tmp/4.jpg"], timeoutMs: 5_000 },
+        store,
+        new AbortController().signal,
+      );
+      assert.equal(res.text, "probe1A all 4 mounted");
+      assert.deepEqual(
+        setFiles1A.map((c) => c.files),
+        [["/tmp/1.jpg"], ["/tmp/2.jpg"], ["/tmp/3.jpg"], ["/tmp/4.jpg"]],
+        "must not early-exit at fallbackMs and skip files 2..4 when no alternate input exists",
+      );
+    } finally {
+      c1A.dispose();
+    }
+
+    // probe1B: Primary input fails to render chip -> falls back to freshAlternate (image/*).
+    // On freshAlternate, 1st image takes 60ms (> 15ms fallbackMs) to render -> must wait full budget and mount all 4 files!
+    const engine1B = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      attachReadyTimeoutMs: 600,
+      attachFallbackDelayMs: 15,
+      attachSettleDelayMs: 0,
+    });
+    const setFiles1B = [];
+    let altMountCount = 0;
+    let altFirstMountAt = 0;
+    let submitted1B = false;
+    const { client: c1B, tab: t1B } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [71, 72] });
+      if (command.method === "DOM.getAttributes") {
+        const attrs = command.params?.nodeId === 71
+          ? ["type", "file", "multiple", "", "accept", ".pdf,.txt"]
+          : ["type", "file", "multiple", "", "accept", "image/*"];
+        return sock.reply(command, { attributes: attrs });
+      }
+      if (command.method === "DOM.setFileInputFiles") {
+        setFiles1B.push(command.params);
+        if (command.params.nodeId === 72) {
+          altMountCount++;
+          if (altMountCount === 1) altFirstMountAt = Date.now();
+        }
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          // Primary (nodeId 71) never renders any chip; freshAlternate (nodeId 72) takes 60ms on 1st file then renders immediately
+          const rendered = altMountCount === 0
+            ? 0
+            : (altMountCount === 1 && Date.now() - altFirstMountAt < 60 ? 0 : altMountCount);
+          return sock.reply(command, {
+            result: {
+              value: {
+                chipCount: rendered,
+                chipGroup: rendered > 0 ? "container" : "none",
+                chipSelector: rendered > 0 ? "uploader-file-preview" : "",
+                groupCounts: { container: rendered, removeButton: 0, composerOnly: 0 },
+                hasChip: rendered > 0,
+                uploading: false,
+                sendReady: true,
+              },
+            },
+          });
+        }
+        if (expr.includes("composer_missing")) {
+          submitted1B = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app/probe1b001",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: submitted1B ? 1 : 0,
+                domText: submitted1B ? "probe1B alternate all 4 mounted" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submitted1B ? 0 : 10,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      const res = await engine1B.sendTurn(
+        t1B,
+        { prompt: "4 HD fallback to alternate", attachments: ["/tmp/1.jpg", "/tmp/2.jpg", "/tmp/3.jpg", "/tmp/4.jpg"], timeoutMs: 5_000 },
+        store,
+        new AbortController().signal,
+      );
+      assert.equal(res.text, "probe1B alternate all 4 mounted");
+      assert.deepEqual(
+        setFiles1B,
+        [
+          { nodeId: 71, files: ["/tmp/1.jpg"] },
+          { nodeId: 72, files: ["/tmp/1.jpg"] },
+          { nodeId: 72, files: ["/tmp/2.jpg"] },
+          { nodeId: 72, files: ["/tmp/3.jpg"] },
+          { nodeId: 72, files: ["/tmp/4.jpg"] },
+        ],
+        "freshAlternate must not early-exit on 1st file and must mount all 4 files",
+      );
+    } finally {
+      c1B.dispose();
+    }
+
+    // probe1C: Single input with 4 files where 1st file NEVER renders chip (addedChips=0, uploading=false) through full attachReadyTimeoutMs
+    // Must throw GeminiProfileError("attachment_timeout", hasOutput: false) instead of silently skipping files 2..4 and submitting.
+    const engine1C = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      attachReadyTimeoutMs: 45,
+      attachFallbackDelayMs: 10,
+      attachSettleDelayMs: 0,
+    });
+    let submitted1C = false;
+    const { client: c1C, tab: t1C } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "DOM.getDocument") return sock.reply(command, { root: { nodeId: 1 } });
+      if (command.method === "DOM.querySelectorAll") return sock.reply(command, { nodeIds: [81] });
+      if (command.method === "DOM.getAttributes") return sock.reply(command, { attributes: ["type", "file", "multiple", ""] });
+      if (command.method === "DOM.setFileInputFiles") return sock.reply(command, {});
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("chipGroup") && expr.includes("uploading")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                chipCount: 0,
+                chipGroup: "none",
+                chipSelector: "",
+                groupCounts: { container: 0, removeButton: 0, composerOnly: 0 },
+                hasChip: false,
+                uploading: false,
+                sendReady: true,
+              },
+            },
+          });
+        }
+        if (expr.includes("composer_missing")) {
+          submitted1C = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      await assert.rejects(
+        () => engine1C.sendTurn(
+          t1C,
+          { prompt: "Never renders chip", attachments: ["/tmp/1.jpg", "/tmp/2.jpg", "/tmp/3.jpg", "/tmp/4.jpg"], timeoutMs: 5_000 },
+          store,
+          new AbortController().signal,
+        ),
+        (err) => err instanceof GeminiProfileError
+          && err.profileReason === "attachment_timeout"
+          && err.kind === "timeout"
+          && err.hasOutput === false,
+      );
+      assert.equal(submitted1C, false, "must never silently submit when multi-file first image timed out");
+    } finally {
+      c1C.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("T-049 ISS-022 regression: sidebar recovery guards against lazy-load hijack, active streaming, and non-conversation routes", async () => {
+  // probe2B: pollStateScript only extracts valid conversation hrefs inside sidebar containers, skipping feature routes
+  const makeLink = (href) => ({ getAttribute: (attr) => (attr === "href" ? href : null) });
+  const sideNavWithFeatureLinks = {
+    querySelectorAll(sel) {
+      if (sel === 'a[href^="/app/"]') {
+        return [
+          makeLink("/app/settings"),
+          makeLink("/app/gems"),
+          makeLink("/app/extensions"),
+          makeLink("/app/mystuff"),
+          makeLink("/app/activity"),
+          makeLink("/app/help"),
+          makeLink("/app/download"),
+          makeLink("/app/updates"),
+          makeLink("/app/faq"),
+          makeLink("/app/a1b2c3d4e5f67890"),
+        ];
+      }
+      return [];
+    },
+  };
+  const docWithSideNav = {
+    title: "Gemini",
+    body: { innerText: "" },
+    querySelector(sel) {
+      // Main page link outside sidebar should never be picked up
+      if (sel === 'a[href^="/app/"]') return makeLink("/app/settings");
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes("bard-sidenav")) return [sideNavWithFeatureLinks];
+      return [];
+    },
+  };
+  const pollRes2B = vm.runInNewContext(pollStateScript, {
+    document: docWithSideNav,
+    location: { href: "https://gemini.google.com/image" },
+  });
+  assert.equal(pollRes2B.topConversationHref, "/app/a1b2c3d4e5f67890");
+
+  // When sidebar only contains feature links or no sidebar exists, topConversationHref must be empty
+  const docOnlyFeatureLinks = {
+    title: "Gemini",
+    body: { innerText: "" },
+    querySelector: (sel) => (sel === 'a[href^="/app/"]' ? makeLink("/app/outside123456") : null),
+    querySelectorAll(sel) {
+      if (sel.includes("bard-sidenav")) {
+        return [{
+          querySelectorAll: () => [makeLink("/app/settings"), makeLink("/app/gems"), makeLink("/app/extensions")],
+        }];
+      }
+      return [];
+    },
+  };
+  const pollResEmpty = vm.runInNewContext(pollStateScript, {
+    document: docOnlyFeatureLinks,
+    location: { href: "https://gemini.google.com/app" },
+  });
+  assert.equal(pollResEmpty.topConversationHref, "");
+
+  assert.equal(isValidSidebarConversationHref("/app/settings"), false);
+  assert.equal(isValidSidebarConversationHref("/app/gems"), false);
+  assert.equal(isValidSidebarConversationHref("/app/extensions"), false);
+  assert.equal(isValidSidebarConversationHref("/app/mystuff"), false);
+  assert.equal(isValidSidebarConversationHref("/app/a1b2c3d4e5f67890"), true);
+  assert.equal(isValidSidebarConversationHref("/app/abcdefabcdefabcd"), true);
+  assert.equal(isValidSidebarConversationHref("/app/newthread99"), true);
+
+  // probe2A: Lazy-loaded sidebar (baselineTopConversationHref === "") and active streaming (isStreaming === true)
+  // must NEVER hijack the current generation with Page.navigate to an older thread.
+  const dir = await mkdtemp(join(tmpdir(), "lychee-iss022-"));
+  const store = new LocalStore(dir);
+  try {
+    const engine = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      dispatchConfirmTimeoutMs: 40,
+      maxSubmitRetries: 0,
+    });
+
+    // Case 2A-1: baselineTopConversationHref === "" (sidebar lazy-loaded after submit), old thread appears while waiting on /app
+    const navUrlsLazy = [];
+    let pollsLazy = 0;
+    let submittedLazy = false;
+    const { client: cLazy, tab: tLazy } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "Page.navigate") {
+        navUrlsLazy.push(command.params?.url);
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("composer_missing")) {
+          submittedLazy = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          pollsLazy++;
+          const ready = submittedLazy && pollsLazy >= 6;
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: ready ? 1 : 0,
+                domText: ready ? "Fresh current answer" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submittedLazy ? 0 : 12,
+                // Baseline poll returns "" (lazy-load not ready); later polls expose yesterday's old thread
+                topConversationHref: pollsLazy <= 1 ? "" : "/app/yesterday012345",
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      const res = await engine.sendTurn(tLazy, { prompt: "Fresh question", timeoutMs: 5_000 }, store, new AbortController().signal);
+      assert.equal(res.text, "Fresh current answer");
+      assert.equal(navUrlsLazy.length, 0, "must never navigate to lazy-loaded old sidebar thread when baselineTopConversationHref is empty");
+    } finally {
+      cLazy.dispose();
+    }
+
+    // Case 2A-2: isStreaming === true on /image with new topConversationHref -> must NOT interrupt active streaming with Page.navigate
+    const navUrlsStreaming = [];
+    let pollsStreaming = 0;
+    let submittedStreaming = false;
+    const { client: cStream, tab: tStream } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "Page.navigate") {
+        navUrlsStreaming.push(command.params?.url);
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/image", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("composer_missing")) {
+          submittedStreaming = true;
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          pollsStreaming++;
+          const finished = submittedStreaming && pollsStreaming >= 6;
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/image",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: submittedStreaming && !finished,
+                responseCount: finished ? 1 : 0,
+                domText: finished ? "Streamed answer without hijack" : "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submittedStreaming ? 0 : 12,
+                topConversationHref: pollsStreaming <= 1 ? "/app/oldthread01" : "/app/newthread99",
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      const res = await engine.sendTurn(tStream, { prompt: "Streaming question", timeoutMs: 5_000 }, store, new AbortController().signal);
+      assert.equal(res.text, "Streamed answer without hijack");
+      assert.equal(navUrlsStreaming.length, 0, "must never interrupt active isStreaming=true turn with sidebar navigation");
+    } finally {
+      cStream.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("T-049 ISS-023 regression: pageProbeScript/ensureConversationPage filter hidden spinners and upload_in_progress throws GeminiProfileError(attachment_timeout)", async () => {
+  // 1. pageProbeScript filters hidden spinners (aria-hidden / display:none / visibility:hidden / opacity:0)
+  const hiddenSpinnerAria = { getAttribute: (a) => (a === "aria-hidden" ? "true" : null), _style: { display: "block", visibility: "visible", opacity: "1" } };
+  const hiddenSpinnerDisplay = { getAttribute: () => null, _style: { display: "none", visibility: "visible", opacity: "1" } };
+  const hiddenSpinnerOpacity = { getAttribute: () => null, _style: { display: "block", visibility: "visible", opacity: "0" } };
+  const visibleSpinner = { getAttribute: () => null, _style: { display: "block", visibility: "visible", opacity: "1" } };
+
+  const runProbeWithSpinners = (spinners) => vm.runInNewContext(pageProbeScript, {
+    document: {
+      title: "Gemini",
+      body: { innerText: "" },
+      querySelector: () => null,
+      querySelectorAll(sel) {
+        if (sel.includes("progressbar")) return spinners;
+        return [];
+      },
+    },
+    location: { href: "https://gemini.google.com/app" },
+    getComputedStyle: (el) => el._style,
+  });
+
+  assert.equal(runProbeWithSpinners([hiddenSpinnerAria, hiddenSpinnerDisplay, hiddenSpinnerOpacity]).hasStaleAttachments, false);
+  assert.equal(runProbeWithSpinners([hiddenSpinnerDisplay, visibleSpinner]).hasStaleAttachments, true);
+
+  // 2. ensureConversationPage evaluates hidden spinner as hasStaleAttachments=false (no spurious reload),
+  //    and upload_in_progress from buildSubmitScript throws GeminiProfileError("attachment_timeout", { hasOutput: false }).
+  const dir = await mkdtemp(join(tmpdir(), "lychee-iss023-"));
+  const store = new LocalStore(dir);
+  try {
+    const engine = new CdpGeminiEngine({ pollIntervalMs: 5, settlePolls: 1, maxSubmitRetries: 0 });
+    const navCalls = [];
+    const { client, tab } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "Page.navigate") {
+        navCalls.push(command.params?.url);
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) {
+          // Actually execute ensureConversationPage's real expression in VM with a hidden spinner!
+          const val = vm.runInNewContext(expr, {
+            location: { href: "https://gemini.google.com/app" },
+            document: {
+              querySelector: () => null,
+              querySelectorAll: (sel) => (sel.includes("progressbar") ? [hiddenSpinnerAria, hiddenSpinnerDisplay] : []),
+            },
+            getComputedStyle: (el) => el._style,
+          });
+          return sock.reply(command, { result: { value: val } });
+        }
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("composer_missing")) {
+          return sock.reply(command, { result: { value: { ok: false, reason: "upload_in_progress" } } });
+        }
+        if (expr.includes("responseCount")) {
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: 0,
+                domText: "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: 10,
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+    try {
+      await assert.rejects(
+        () => engine.sendTurn(tab, { prompt: "Upload still active", timeoutMs: 5_000 }, store, new AbortController().signal),
+        (err) => err instanceof GeminiProfileError
+          && err.profileReason === "attachment_timeout"
+          && err.kind === "timeout"
+          && err.hasOutput === false,
+      );
+      assert.equal(navCalls.length, 0, "hidden spinner must not trigger spurious Page.navigate reload in ensureConversationPage");
+    } finally {
+      client.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("T-051: processSession non-content framing chunks (>64B) do not block sidebar recovery when foreground stays on /app", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-t051-sidebar-"));
+  const store = new LocalStore(dir);
+  try {
+    const engine = new CdpGeminiEngine({
+      pollIntervalMs: 5,
+      settlePolls: 1,
+      dispatchConfirmTimeoutMs: 40,
+      maxSubmitRetries: 0,
+    });
+    const navUrls = [];
+    let submitted = false;
+    let recovered = false;
+    let polls = 0;
+
+    const { client, tab } = await createMockTab((command, sock) => {
+      if (command.method === "Network.getCookies") return sock.reply(command, { cookies: [{ name: "SID" }] });
+      if (command.method === "Page.navigate") {
+        navUrls.push(command.params?.url);
+        if (command.params?.url === "https://gemini.google.com/app/newthread987654") {
+          recovered = true;
+        }
+        return sock.reply(command, {});
+      }
+      if (command.method === "Runtime.evaluate") {
+        const expr = String(command.params?.expression ?? "");
+        if (expr.startsWith("({ url:")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", hasStaleAttachments: false } } });
+        }
+        if (expr.includes("captchaEl") && !expr.includes("responseCount")) {
+          return sock.reply(command, { result: { value: { url: "https://gemini.google.com/app", title: "Gemini", bodyText: "", hasComposer: true, hasSignInLink: false, captchaDom: "" } } });
+        }
+        if (expr.includes("composer_missing")) {
+          submitted = true;
+          queueMicrotask(() => {
+            // Emit processSession dispatch + a >64B non-content framing chunk (no text, no images)
+            sock.frame({
+              sessionId: "sess-1",
+              method: "Runtime.bindingCalled",
+              params: {
+                name: "__lycheeGeminiReport",
+                payload: JSON.stringify({ type: "dispatch", isProcessSession: true }),
+              },
+            });
+            sock.frame({
+              sessionId: "sess-1",
+              method: "Runtime.bindingCalled",
+              params: {
+                name: "__lycheeGeminiReport",
+                payload: JSON.stringify({
+                  type: "chunk",
+                  status: 200,
+                  isProcessSession: true,
+                  body: JSON.stringify({ sessionMeta: "x".repeat(96), keepalive: true }),
+                }),
+              },
+            });
+          });
+          return sock.reply(command, { result: { value: { ok: true, method: "button" } } });
+        }
+        if (expr.includes("responseCount")) {
+          polls++;
+          if (recovered) {
+            return sock.reply(command, {
+              result: {
+                value: {
+                  url: "https://gemini.google.com/app/newthread987654",
+                  title: "Gemini",
+                  bodyText: "",
+                  hasComposer: true,
+                  hasSignInLink: false,
+                  captchaDom: "",
+                  isStreaming: false,
+                  responseCount: 1,
+                  domText: "Recovered response from sidebar thread",
+                  domImages: [],
+                  quotaBanner: "",
+                  composerTextLen: 0,
+                  topConversationHref: "/app/newthread987654",
+                },
+              },
+            });
+          }
+          return sock.reply(command, {
+            result: {
+              value: {
+                url: "https://gemini.google.com/app",
+                title: "Gemini",
+                bodyText: "",
+                hasComposer: true,
+                hasSignInLink: false,
+                captchaDom: "",
+                isStreaming: false,
+                responseCount: 0,
+                domText: "",
+                domImages: [],
+                quotaBanner: "",
+                composerTextLen: submitted ? 2800 : 0,
+                topConversationHref: polls <= 1 ? "/app/oldthread123456" : "/app/newthread987654",
+              },
+            },
+          });
+        }
+        return sock.reply(command, { result: { value: true } });
+      }
+      sock.reply(command, {});
+    });
+
+    try {
+      const result = await engine.sendTurn(tab, { prompt: "Long prompt", timeoutMs: 5_000 }, store, new AbortController().signal);
+      assert.equal(result.text, "Recovered response from sidebar thread");
+      assert.equal(result.nativeUrl, "https://gemini.google.com/app/newthread987654");
+      assert.deepEqual(navUrls, ["https://gemini.google.com/app/newthread987654"]);
+    } finally {
+      client.dispose();
+    }
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

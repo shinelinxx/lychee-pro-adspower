@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Paseo Plugin](https://img.shields.io/badge/Paseo-%3E%3D0.18.1-emerald.svg)](https://getpaseo.com)
-[![Version](https://img.shields.io/badge/version-0.2.7-informational.svg)](https://github.com/shinelinxx/lychee-pro-adspower/releases/tag/v0.2.7)
+[![Version](https://img.shields.io/badge/version-0.2.8-informational.svg)](https://github.com/shinelinxx/lychee-pro-adspower/releases/tag/v0.2.8)
 
 面向 [Paseo](https://getpaseo.com)（`>= 0.18.1`）的网页 AI 多账号池插件（插件 ID：`lychee-pro`），支持 **内置 AdsPower CDP（Gemini，默认）** 与 **外部 LycheePro 控制端口（17322）** 双后端共存。通过统一工具接口（`lychee_ask`、`lychee_accounts`、`lychee_history`）与桌面端/手机端显式快捷入口，为 Paseo 前台 Agent 注入网页 AI 问答、多轮续聊、深度思考（Deep Think）、深度研究（Deep Research）、原生生图与附件上传能力。
 

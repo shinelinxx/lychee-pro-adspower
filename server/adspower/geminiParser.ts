@@ -124,6 +124,7 @@ function dedupeImages(items: readonly GeminiImageRef[]): GeminiImageRef[] {
   const seen = new Map<string, GeminiImageRef>();
   for (const item of items) {
     if (!isHttpUrl(item.url) && !item.url.startsWith("data:image/")) continue;
+    if (isIgnoredImageUrl(item.url)) continue;
     if (!seen.has(item.url)) seen.set(item.url, item);
   }
   return [...seen.values()];
@@ -492,11 +493,11 @@ function protoMessage(fields: ProtoField[] | undefined, fieldNum: number): Proto
 }
 
 function isIgnoredCitationUrl(url: string): boolean {
-  return /gemini\.google\.com|google\.com\/maps|googleapis\.com|drive-thirdparty\.googleusercontent\.com|contribution\.usercontent\.google\.com|googleusercontent\.com\/image_generation_content|gstatic\.com\/favicon|gstatic\.com\/images\/branding|vertexaisearch\.cloud\.google\.com\/grounding-api-redirect/i.test(url);
+  return /gemini\.google\.com|google\.com\/maps|googleapis\.com|drive-thirdparty\.googleusercontent\.com|contribution\.usercontent\.google\.com|googleusercontent\.com\/image_generation_content|googleusercontent\.com\/(?:a|ogw)\/|gstatic\.com\/favicon|gstatic\.com\/images\/branding|media_gen_templates|image_templates|ssl\.gstatic\.com\/|vertexaisearch\.cloud\.google\.com\/grounding-api-redirect/i.test(url);
 }
 
 function isIgnoredImageUrl(url: string): boolean {
-  return /\/maps\/vt\/|favicon-tbn|faviconV2|\/images\/branding\/|googleusercontent\.com\/image_generation_content/i.test(url);
+  return /\/maps\/vt\/|favicon-tbn|faviconV2|\/images\/branding\/|googleusercontent\.com\/image_generation_content|googleusercontent\.com\/(?:a|ogw)\/|media_gen_templates|image_templates|ssl\.gstatic\.com\//i.test(url);
 }
 
 const imageGenPlaceholderMdRegex = /!\[[^\]]*\]\(\s*https?:\/\/googleusercontent\.com\/image_generation_content\/[^\s)]+\s*\)/gi;
@@ -526,21 +527,103 @@ function stripStyleElicitationTags(text: string): string {
     + withoutSelfClosing.slice(endPos);
 }
 
-/**
- * Remove Gemini image-generation placeholder links/tags and internal UI tags while preserving meaningful caption text.
- */
-export function stripImagePlaceholders(text: string): string {
-  if (!text) return "";
-  const cleaned = stripStyleElicitationTags(
-    text
+function stripPlaceholdersOutsideFence(segment: string): string {
+  return stripStyleElicitationTags(
+    segment
       .replace(imageGenPlaceholderMdRegex, "")
       .replace(imageGenPlaceholderXmlRegex, "")
       .replace(imageGenPlaceholderUrlRegex, ""),
   );
-  return cleaned
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+}
+
+function isPeriodicString(value: string): boolean {
+  return (value + value).indexOf(value, 1) < value.length;
+}
+
+/**
+ * Deduplicate an exact repeated response concatenated twice (e.g. occasional Gemini image-turn
+ * captions emitted back-to-back with or without whitespace/newline separators) in O(n) time.
+ * Skips already-periodic strings (e.g. repeated tokens) so structured/synthetic repetitions stay intact.
+ */
+export function dedupeRepeatedText(text: string): string {
+  const trimmed = text.trim();
+  const len = trimmed.length;
+  if (len < 12) return trimmed;
+  if (len % 2 === 0) {
+    const half = len / 2;
+    const first = trimmed.slice(0, half);
+    if (first === trimmed.slice(half) && !isPeriodicString(first)) {
+      return first.trim();
+    }
+  }
+  const mid = Math.floor(len / 2);
+  if (/\s/.test(trimmed[mid]!)) {
+    let leftEnd = mid;
+    while (leftEnd > 0 && /\s/.test(trimmed[leftEnd - 1]!)) leftEnd--;
+    let rightStart = mid + 1;
+    while (rightStart < len && /\s/.test(trimmed[rightStart]!)) rightStart++;
+    if (leftEnd >= 6 && leftEnd === len - rightStart) {
+      const first = trimmed.slice(0, leftEnd);
+      if (first === trimmed.slice(rightStart) && !isPeriodicString(first)) {
+        return first;
+      }
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Remove Gemini image-generation placeholder links/tags and internal UI tags while preserving
+ * meaningful caption text and protecting Markdown fenced code blocks (`inCodeFence`).
+ */
+export function stripImagePlaceholders(text: string): string {
+  if (!text) return "";
+  const lines = text.split("\n");
+  const output: string[] = [];
+  let nonFenceBuffer: string[] = [];
+  let inCodeFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  const flushNonFence = () => {
+    if (nonFenceBuffer.length === 0) return;
+    const cleaned = stripPlaceholdersOutsideFence(nonFenceBuffer.join("\n"))
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n");
+    output.push(cleaned);
+    nonFenceBuffer = [];
+  };
+
+  for (const line of lines) {
+    if (!inCodeFence) {
+      const openMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (openMatch) {
+        const marker = openMatch[1]!;
+        const rest = line.slice(openMatch[0].length);
+        if (marker[0] === "~" || !rest.includes("`")) {
+          flushNonFence();
+          inCodeFence = true;
+          fenceChar = marker[0]!;
+          fenceLen = marker.length;
+          output.push(line);
+          continue;
+        }
+      }
+      nonFenceBuffer.push(line);
+    } else {
+      output.push(line);
+      const closeMatch = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
+      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
+        inCodeFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    }
+  }
+  flushNonFence();
+
+  const joined = output.join("\n").trim();
+  return dedupeRepeatedText(joined);
 }
 
 function collectProtoUrlsAndThinking(
@@ -554,7 +637,8 @@ function collectProtoUrlsAndThinking(
   if (!parsed) {
     const str = decodeUtf8(bytes);
     if (!str) return;
-    if (geminiImageHost.test(str) && !isIgnoredImageUrl(str)) {
+    if (isIgnoredImageUrl(str)) return;
+    if (geminiImageHost.test(str)) {
       images.push({ url: str });
     } else if (isHttpUrl(str) && !isIgnoredCitationUrl(str)) {
       citations.push({ url: str });
@@ -564,10 +648,14 @@ function collectProtoUrlsAndThinking(
   for (const field of parsed) {
     if (field.wire === 2 && field.bytes) {
       const str = decodeUtf8(field.bytes);
-      if (str && geminiImageHost.test(str) && !isIgnoredImageUrl(str)) {
-        images.push({ url: str });
-      } else if (str && isHttpUrl(str) && !isIgnoredCitationUrl(str)) {
-        citations.push({ url: str });
+      if (str && (isIgnoredImageUrl(str) || geminiImageHost.test(str))) {
+        if (!isIgnoredImageUrl(str)) {
+          images.push({ url: str });
+        }
+      } else if (str && isHttpUrl(str)) {
+        if (!isIgnoredCitationUrl(str)) {
+          citations.push({ url: str });
+        }
       } else {
         collectProtoUrlsAndThinking(field.bytes, citations, images, depth + 1);
       }

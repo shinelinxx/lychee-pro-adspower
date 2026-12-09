@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { LycheeError } from "../server/errors.ts";
 import { GeminiProfileError } from "../server/adspower/geminiEngine.ts";
@@ -329,6 +329,137 @@ test("AdsPowerBackend throws explicit unsupported_mode error when all profiles l
     const accounts = await backend.accounts();
     assert.equal(accounts.find((a) => a.id === "prof1")?.status, "ready");
     assert.equal(accounts.find((a) => a.id === "prof2")?.status, "ready");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AdsPowerBackend switches accounts on attachment_timeout when non-strict without penalizing profile, stages & cleans attachments, and respects strict:true", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-attach-timeout-failover-"));
+  try {
+    const store = new LocalStore(dir);
+    const srcAttachment = join(dir, "ref_01.jpg");
+    await writeFile(srcAttachment, Buffer.from("fake-jpg-bytes"));
+    const attempted = [];
+    const seenAttachments = [];
+    const harness = createHarness({
+      profileIds: ["prof1", "prof2"],
+      active: ["prof1", "prof2"],
+      engineSend: async (profileId, request) => {
+        attempted.push(profileId);
+        seenAttachments.push([...(request.attachments ?? [])]);
+        if (profileId === "prof1") {
+          throw new GeminiProfileError(
+            "attachment_timeout",
+            "附件上传超时，请减少单次附件体积或稍后重试。",
+            { hasOutput: false },
+          );
+        }
+        return { text: "uploaded on prof2", citations: [], images: [], nativeUrl: "https://gemini.google.com/app/p2" };
+      },
+    });
+
+    const backend = new AdsPowerBackend({
+      api: harness.api,
+      tabPool: harness.tabPool,
+      store,
+      profileIds: ["prof1", "prof2"],
+      engine: harness.engine,
+    });
+
+    const reply = await backend.send({ text: "4 images", attachments: [srcAttachment], timeoutMs: 5_000 });
+    assert.equal(reply.accountId, "prof2");
+    assert.deepEqual(attempted, ["prof1", "prof2"]);
+    // Both attempts reused the same staged temp copy (different from source path)
+    assert.equal(seenAttachments.length, 2);
+    assert.equal(seenAttachments[0].length, 1);
+    assert.notEqual(seenAttachments[0][0], srcAttachment);
+    assert.deepEqual(seenAttachments[0], seenAttachments[1]);
+    // Staged directory was cleaned up in finally
+    await assert.rejects(() => stat(dirname(seenAttachments[0][0])));
+    // Conversation history preserves original source path (not deleted temp path)
+    const history = await backend.messages(reply.conversationId);
+    assert.equal(history[0].attachments?.[0]?.url, srcAttachment);
+
+    // prof1 must remain ready (NOT needs_login or cooldown)
+    const accounts = await backend.accounts();
+    assert.equal(accounts.find((a) => a.id === "prof1")?.status, "ready");
+    assert.equal(accounts.find((a) => a.id === "prof2")?.status, "ready");
+
+    // strict: true forbids failover, surfaces timeout error, and still cleans up staged dir
+    attempted.length = 0;
+    seenAttachments.length = 0;
+    await assert.rejects(
+      () => backend.send({ text: "Strict upload", accountId: "prof1", strict: true, attachments: [srcAttachment], timeoutMs: 5_000 }),
+      (err) => err instanceof GeminiProfileError && err.profileReason === "attachment_timeout" && err.kind === "timeout",
+    );
+    assert.deepEqual(attempted, ["prof1"]);
+    assert.equal(seenAttachments.length, 1);
+    await assert.rejects(() => stat(dirname(seenAttachments[0][0])));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("AdsPowerBackend subtracts elapsed time on failover and stops when total timeoutMs budget is exhausted", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lychee-failover-budget-"));
+  try {
+    const store = new LocalStore(dir);
+    let clock = 10_000;
+    const seenTimeouts = [];
+    const harness = createHarness({
+      profileIds: ["prof1", "prof2"],
+      active: ["prof1", "prof2"],
+      engineSend: async (profileId, request) => {
+        seenTimeouts.push({ profileId, timeoutMs: request.timeoutMs });
+        if (profileId === "prof1") {
+          clock += 3_000;
+          throw new GeminiProfileError("attachment_timeout", "附件上传超时", { hasOutput: false });
+        }
+        return { text: "ok on prof2", citations: [], images: [], nativeUrl: "https://gemini.google.com/app/p2" };
+      },
+    });
+
+    const backend = new AdsPowerBackend({
+      api: harness.api,
+      tabPool: harness.tabPool,
+      store,
+      profileIds: ["prof1", "prof2"],
+      engine: harness.engine,
+      now: () => clock,
+    });
+
+    const reply = await backend.send({ text: "budget check", timeoutMs: 10_000 });
+    assert.equal(reply.accountId, "prof2");
+    assert.deepEqual(seenTimeouts, [
+      { profileId: "prof1", timeoutMs: 10_000 },
+      { profileId: "prof2", timeoutMs: 7_000 },
+    ]);
+
+    // When first attempt consumes entire timeoutMs budget, do not start a second attempt
+    seenTimeouts.length = 0;
+    const exhaustedHarness = createHarness({
+      profileIds: ["prof1", "prof2"],
+      active: ["prof1", "prof2"],
+      engineSend: async (profileId, request) => {
+        seenTimeouts.push({ profileId, timeoutMs: request.timeoutMs });
+        clock += 10_000;
+        throw new GeminiProfileError("attachment_timeout", "附件上传超时", { hasOutput: false });
+      },
+    });
+    const exhaustedBackend = new AdsPowerBackend({
+      api: exhaustedHarness.api,
+      tabPool: exhaustedHarness.tabPool,
+      store,
+      profileIds: ["prof1", "prof2"],
+      engine: exhaustedHarness.engine,
+      now: () => clock,
+    });
+    await assert.rejects(
+      () => exhaustedBackend.send({ text: "budget exhausted", timeoutMs: 10_000 }),
+      (err) => err instanceof GeminiProfileError && err.profileReason === "attachment_timeout",
+    );
+    assert.deepEqual(seenTimeouts, [{ profileId: "prof1", timeoutMs: 10_000 }]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

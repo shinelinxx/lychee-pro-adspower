@@ -538,7 +538,7 @@ test("attachFiles uses pre-upload baseline, avoids 15s hang on empty-input sendR
   const dataDir = await makeTempDir(t);
   const store = new LocalStore(dataDir);
 
-  function createAttachmentTab({ baseline, afterUpload, onAttachEval }) {
+  function createAttachmentTab({ baseline, afterUpload, onAttachEval, withAlternateImageInput = false }) {
     let uploaded = false;
     let uploadAt = 0;
     let submitAt = 0;
@@ -561,10 +561,23 @@ test("attachFiles uses pre-upload baseline, avoids 15s hang on empty-input sendR
           return { cookies: [{ name: "__Secure-1PSID", domain: ".google.com" }] };
         }
         if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+        if (method === "DOM.querySelectorAll" && withAlternateImageInput) {
+          return { nodeIds: [42, 43] };
+        }
+        if (method === "DOM.getAttributes" && withAlternateImageInput) {
+          return {
+            attributes: params?.nodeId === 42
+              ? ["type", "file", "accept", ".pdf,.txt"]
+              : ["type", "file", "accept", "image/*"],
+          };
+        }
         if (method === "DOM.querySelector") return { nodeId: 42 };
         if (method === "DOM.setFileInputFiles") {
           uploaded = true;
-          uploadAt = Date.now();
+          if (!uploadAt) uploadAt = Date.now();
+          if (withAlternateImageInput && params?.nodeId === 43) {
+            afterIdx = afterUpload.length - 1;
+          }
           return {};
         }
         if (method === "Runtime.evaluate") {
@@ -658,10 +671,14 @@ test("attachFiles uses pre-upload baseline, avoids 15s hang on empty-input sendR
     `expected prompt completion without 15s hang, got ${baselineTab.attachDurationMs}ms`,
   );
 
-  // 2. Empty input sendReady=false with no new chip falls back at fallbackMs (~150ms), never attachReadyTimeoutMs (1500ms)
+  // 2. Empty input sendReady=false with no new chip on primary falls back to alternate image/* at fallbackMs (~150ms), never attachReadyTimeoutMs (1500ms)
   const fallbackTab = createAttachmentTab({
     baseline: { chipCount: 0, hasChip: false, uploading: false, sendReady: false },
-    afterUpload: [{ chipCount: 0, hasChip: false, uploading: false, sendReady: false }],
+    afterUpload: [
+      { chipCount: 0, hasChip: false, uploading: false, sendReady: false },
+      { chipCount: 1, hasChip: true, uploading: false, sendReady: false },
+    ],
+    withAlternateImageInput: true,
   });
   const res2 = await engine.sendTurn(
     fallbackTab,

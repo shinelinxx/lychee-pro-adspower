@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   cleanGeminiDomText,
+  dedupeRepeatedText,
   detectCaptchaSignal,
   detectLoginSignal,
   detectQuotaSignal,
@@ -293,4 +294,132 @@ test("stripImagePlaceholders preserves body between self-closing StyleElicitatio
   const afterClosed = "<StyleElicitation></StyleElicitation>" + "<StyleElicitation>".repeat(5000);
   assert.equal(stripImagePlaceholders(afterClosed), unclosed);
   assert.ok(performance.now() - start < 200, "stripImagePlaceholders should remain linear on unclosed tags");
+});
+
+test("stripImagePlaceholders protects Markdown fenced code blocks (inCodeFence) and dedupes doubled captions", () => {
+  const withBacktickFence = [
+    '外部标签：<StyleElicitation /><Image src="image_generation_content/123"/>',
+    "```xml",
+    '<Image src="image_generation_content/keep_me"/>',
+    "<StyleElicitation />",
+    "```",
+    "外部正文保留。",
+  ].join("\n");
+  assert.equal(
+    stripImagePlaceholders(withBacktickFence),
+    [
+      "外部标签：",
+      "```xml",
+      '<Image src="image_generation_content/keep_me"/>',
+      "<StyleElicitation />",
+      "```",
+      "外部正文保留。",
+    ].join("\n"),
+  );
+
+  const withTildeFence = [
+    "~~~html",
+    "<StyleElicitation>keep inside tilde</StyleElicitation>",
+    "https://googleusercontent.com/image_generation_content/keep_url",
+    "~~~",
+    "<StyleElicitation />",
+  ].join("\n");
+  assert.equal(
+    stripImagePlaceholders(withTildeFence),
+    [
+      "~~~html",
+      "<StyleElicitation>keep inside tilde</StyleElicitation>",
+      "https://googleusercontent.com/image_generation_content/keep_url",
+      "~~~",
+    ].join("\n"),
+  );
+
+  assert.equal(dedupeRepeatedText("Here is your generated image.Here is your generated image."), "Here is your generated image.");
+  assert.equal(dedupeRepeatedText("已为你生成四宫格拼贴图。\n\n已为你生成四宫格拼贴图。"), "已为你生成四宫格拼贴图。");
+  assert.equal(dedupeRepeatedText("Line 1\nLine 2\n\nLine 1\nLine 2"), "Line 1\nLine 2");
+  assert.equal(dedupeRepeatedText("短文本"), "短文本");
+  assert.equal(dedupeRepeatedText("abababababab"), "abababababab");
+  assert.equal(stripImagePlaceholders("图片已生成完成。\n图片已生成完成。\n<StyleElicitation />"), "图片已生成完成。");
+});
+
+test("parseGeminiProcessSessionFrames ignores template gallery and user avatar URLs without leaking to citations", () => {
+  const tplUrl = "https://www.gstatic.com/bard-robin-zs/media_gen_templates/image_templates/apple.png";
+  const avatarUrl = "https://lh3.googleusercontent.com/a/ACg8ocAvatar123=w128-h128";
+  const ogwUrl = "https://lh3.googleusercontent.com/ogw/ADea4IAvatar456=s64-c-mo";
+  const sslGstaticUrl = "https://ssl.gstatic.com/ui/v1/icons/mail/rfr/logo.png";
+  const realImgUrl = "https://lh3.googleusercontent.com/gg-dl/real-generated-image";
+  const realCitationUrl = "https://example.com/reference-article";
+  const cand = Buffer.concat([
+    protoBytes(1, "rc_tpl"),
+    protoBytes(2, protoBytes(1, "done")),
+    protoBytes(12, protoBytes(1, tplUrl)),
+    protoBytes(13, protoBytes(1, avatarUrl)),
+    protoBytes(14, protoBytes(1, realImgUrl)),
+    protoBytes(15, protoBytes(1, ogwUrl)),
+    protoBytes(16, protoBytes(1, sslGstaticUrl)),
+    protoBytes(17, protoBytes(1, realCitationUrl)),
+  ]);
+  const payload = Buffer.concat([protoBytes(5, cand)]);
+  const envelope = protoBytes(
+    2,
+    Buffer.concat([
+      protoVarint(1, 5),
+      protoBytes(7, protoBytes(1, protoBytes(4, protoBytes(4, payload)))),
+    ]),
+  );
+  const parsed = parseGeminiProcessSessionFrames(`100\n[[1,[${JSON.stringify(envelope.toString("base64"))}]]]\n`);
+  assert.deepEqual(parsed.images, [{ url: realImgUrl }]);
+  assert.deepEqual(parsed.citations, [{ url: realCitationUrl }]);
+});
+
+test("parseGeminiStreamGenerate and parseGeminiChannelFrames filter avatars and template URLs via dedupeImages", () => {
+  const tplUrl = "https://www.gstatic.com/bard-robin-zs/media_gen_templates/image_templates/apple.png";
+  const avatarUrl = "https://lh3.googleusercontent.com/a/ACg8ocAvatar123=w128-h128";
+  const ogwUrl = "https://lh3.googleusercontent.com/ogw/ADea4IAvatar456=s64-c-mo";
+  const sslGstaticUrl = "https://ssl.gstatic.com/ui/v1/icons/mail/rfr/logo.png";
+  const realStreamImg = "https://lh3.googleusercontent.com/gg-dl/real-stream-img";
+  const realChannelImg = "https://lh3.googleusercontent.com/gg-dl/real-channel-img";
+
+  const streamInner = JSON.stringify([
+    null,
+    ["c_stream_filter", "r_1"],
+    null,
+    null,
+    [
+      [
+        "rc_1",
+        ["Here is your image."],
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        [
+          [avatarUrl, "avatar"],
+          [tplUrl, "template"],
+          [realStreamImg, "real"],
+        ],
+      ],
+    ],
+  ]);
+  const streamRaw = `)]}'\n\n99\n${JSON.stringify([["wrb.fr", null, streamInner]])}\n`;
+  const streamParsed = parseGeminiStreamGenerate(streamRaw);
+  assert.deepEqual(streamParsed.images, [{ url: realStreamImg, alt: "real" }]);
+  assert.deepEqual(streamParsed.citations, []);
+
+  const channelRaw = [
+    `data: ${JSON.stringify({
+      delta: "done",
+      images: [{ url: avatarUrl }, { url: ogwUrl }, { url: tplUrl }, { url: sslGstaticUrl }, { url: realChannelImg }],
+      citations: [{ url: tplUrl }, { url: avatarUrl }, { url: sslGstaticUrl }, { url: "https://example.com/ok" }],
+    })}`,
+  ].join("\n");
+  const channelParsed = parseGeminiChannelFrames(channelRaw);
+  assert.deepEqual(channelParsed.images, [{ url: realChannelImg }]);
+  assert.deepEqual(channelParsed.citations, [{ url: "https://example.com/ok" }]);
 });
